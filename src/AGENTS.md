@@ -5,7 +5,7 @@ Do not read AGENTS.md from other dirs, this is the only AGENTS.md file. Repo roo
 This is _ect_ project, contains:
 
 - Optimized faster zopfli in `zopfli` dir. The official google zopfli is a stronger but slower deflate implementation while keeping decompression compatibility. Widely used in Android APK (ZIP) files that still rely on the deflate.
-- Enhanced PNG filter strategy in `ectpng.cpp`, to make image data more compressible.
+- Enhanced PNG filter strategy in `ect_png.cpp`, to make image data more compressible.
 - The zipalign util in `zipalign` dir, to recompress Android APK.
 - And more.
 
@@ -28,7 +28,20 @@ Prioritize a global view over getting stuck in local optima.
 
 ### Notes for png
 
-In `./ectpng.cpp`. It use `FilterEstimator` and more to optimize PNG filter strategy. Already done.
+In `./ect_png.cpp`. It use `FilterEstimator` and more to optimize png filter strategy. Already done.
+
+### Notes for jpeg
+
+- The mozjpeg is a jpeg encoder, higher visual quality and smaller file sizes, also provides the jpegtran (jpegrescan) feature to optimize jpeg without causing the re-encoding loss. See `./third_party/ref/ect_fhanau/src/mozjpeg` dir and `./third_party/ref/ect_fhanau/src/jpegtran.cpp`, since old ect_fhanau use mozjpeg.
+- The jpeg-xl (jxl) is a new image format. The `cjxl` command-line encoding tool in libjxl supports a `--lossless_jpeg=1` flag, which preserves the DCT from the original jpeg and transcodes the jpeg to jxl without loss quality.
+- Inside the libjxl project, jpegli in the libjxl project is a jpeg encoder + decoder, better than old mozjpeg. However it does not have jpegtran tool.
+- Since jpegli has been split off from the libjxl repository, we used a special way in `./scripts/build.sh fetch` command to merge the jpegli repo back into the libjxl repo so that they can be compiled together.
+
+We have already implemented `./ect_jpeg.cpp`. Provide functions like jpegtran in mozjpeg.
+
+File `./ect_jpeg.cpp` is included in the jpegli source code and compiled alongside it. So it can access the private internal things in jpegli and libjxl.
+
+Should use the facilities provided by libjxl and jpegli for jpeg related operations. Avoid reinventing things when possible.
 
 ## Build and Bench
 

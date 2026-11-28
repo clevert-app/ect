@@ -1,4 +1,4 @@
-#include "ectpng.h"
+#include "ect_png.h"
 #include "png.h"
 #include "zlib.h"
 #include "zopfli/zlib_container.h"

@@ -162,18 +162,14 @@ if [ "$1" = profile ]; then
   add_res 005.tgz 02e2546fde63f7ced89b74f0c76771cbe7b1845e https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz # libpng source code
   add_res 006.zip d856b1ccd937c51aeb9c342e47666fb8c38e7e72 https://mattmahoney.net/dc/enwik8.zip # enwik8
   add_res 007.png a56b45cb4947d7de5941a870b1effe835be61803 https://github.com/utmapp/UTM/raw/refs/tags/v5.0.8/screenmac.png # hd screenshot with wallpaper
-  add_res 008.jpg e15adb2906f6ed578348bda1c6b8da0465e9d55f https://github.com/WINNT-Moments/Windows-Wallpaper-Archive/raw/efd8984fa3bf936b0cb9c2ce4295dc5f939d9da1/Windows%207%20RTM%20Wallpapers/Architecture/img13.jpg # building photo
-  add_res 009.jpg 30dde175a6815231da70938de22f29b59a189fd3 https://github.com/WINNT-Moments/Windows-Wallpaper-Archive/raw/efd8984fa3bf936b0cb9c2ce4295dc5f939d9da1/Windows%207%20RTM%20Wallpapers/Characters/img19.jpg # cartoon picture
-  add_res 010.jpg c25fa031d860ea9338ef3ae1d2930286aa3665d2 https://github.com/WINNT-Moments/Windows-Wallpaper-Archive/raw/efd8984fa3bf936b0cb9c2ce4295dc5f939d9da1/Windows%207%20RTM%20Wallpapers/Landscapes/img10.jpg # nature photo
-  add_res 011.png e9971039b78dad80a73af943235963382cc1679b https://github.com/FreeCAD/FreeCAD/raw/refs/tags/1.1.4/.github/images/bim.png # freecad bim screenshot
-  add_res 012.png 4fb9a56efbff6a82c43b51e10148b480bf3fc5b5 https://github.com/FreeCAD/FreeCAD/raw/refs/tags/1.1.4/.github/images/fem.png # freecad fem screenshot
-  add_res 013.png ec7f334ad37ab5f4a318626d3b66aa4098e46047 https://github.com/FreeCAD/FreeCAD/raw/refs/tags/1.1.4/.github/images/partdesign.png # freecad partdesign screenshot
-  # cp giflib/pic/fire.gif $res_bak/006.gif
+  add_res 008.png e9971039b78dad80a73af943235963382cc1679b https://github.com/FreeCAD/FreeCAD/raw/refs/tags/1.1.4/.github/images/bim.png # freecad bim screenshot
   rm -rf build/misc/pgo/default.profdata build/misc/pgo/*.profraw
   for i in 1 2; do # small files twice is enough
     rm -rf $res
     cp -a $res_bak $res
     export LLVM_PROFILE_FILE=build/misc/pgo/$i.%m.profraw
+    launch() { time -p build/ect "$@" ; }
+    command -v taskset && launch() { time -p taskset -c 2 build/ect "$@" ; }
     if false; then
     time -p build/ect --as cwebp -lossless $res/003.png -o $res/003.webp # to webp lossless
     time -p build/ect --as cwebp -lossless -sharp_yuv -m 6 $res/001.png -o $res/001.webp
@@ -182,21 +178,20 @@ if [ "$1" = profile ]; then
     time -p build/ect --as dwebp -resize 1280 720 $res/002.1.webp -o $res/002.3.png # webp decode and resize
     time -p build/ect --as img2webp -lossy -sharp_yuv -m 6 $res/002.3.png $res/002.2.webp $res/002.3.png -o $res/002.323.webp # to webp animated
     time -p build/ect --as webpinfo pgo_res/002.323.webp
-    time -p build/ect --as cjxl --num_threads=3 -q 100 -e 8 $res/001.png $res/001.jxl # mathematically lossless
-    time -p build/ect --as cjxl --num_threads=3 -q 68 $res/002.png $res/002.jxl
-    time -p build/ect --as cjxl --num_threads=3 -q 85 -e 8 $res/003.png $res/003.jxl
-    time -p build/ect --as cjxl --num_threads=1 $res/006.gif $res/006.jxl
-    time -p build/ect --as djxl --num_threads=3 --pixels_to_jpeg $res/002.jxl $res/002.jpeg # to normal jpeg
-    time -p build/ect --as jxlinfo $res/002.jxl
-    time -p build/ect --as cjpegli -q 75 $res/001.png $res/001.jpegli.jpeg
-    time -p build/ect --as cjpegli -q 60 $res/002.png $res/002.jpegli.jpeg
-    time -p build/ect --as cjpegli -q 85 $res/003.png $res/003.jpegli.jpeg
-    time -p build/ect --as djpegli $res/002.jpegli.jpeg $res/002.jpegli.png
+    launch --as cjxl --num_threads=3 -q 100 -e 8 $res/001.png $res/001.jxl # mathematically lossless
+    launch --as cjxl --num_threads=3 -q 68 $res/002.png $res/002.jxl
+    launch --as cjxl --num_threads=3 -q 85 -e 8 $res/003.png $res/003.jxl
+    launch --as cjxl --num_threads=1 $res/006.gif $res/006.jxl
+    launch --as djxl --num_threads=3 --pixels_to_jpeg $res/002.jxl $res/002.jpeg # to normal jpeg
+    launch --as jxlinfo $res/002.jxl
+    launch --as cjpegli -q 75 $res/001.png $res/001.jpg
+    launch --as cjpegli -q 60 $res/002.png $res/002.jpg
+    launch --as cjpegli -q 85 $res/003.png $res/003.jpg
+    launch --as djpegli $res/002.jpg $res/002.jpg.png
     fi
-    # time -p build/ect -2 -zip $res/006.zip
-    time -p build/ect -6 $res/001.png $res/003.png # high level recompress
-    time -p build/ect -7 $res/005.tgz # gzip decompress + compress
-    ZIPALIGN_THREADS_COUNT=3 ZIPALIGN_ZOPFLI_LEVEL=6 time -p build/ect --as zipalign -z -f -P 4 4 $res/004.apk $res/004.zipalign.apk
+    launch -6 $res/001.png $res/003.png # high level recompress
+    launch -7 $res/005.tgz # gzip decompress + compress
+    ZIPALIGN_THREADS_COUNT=3 ZIPALIGN_ZOPFLI_LEVEL=6 launch --as zipalign -z -f -P 4 4 $res/004.apk $res/004.o.apk
   done
   rm -rf $res
   exit
@@ -207,29 +202,63 @@ if [ "$1" = bench ]; then
   res=build/misc/res ; res_bak=build/misc/res_bak ; rm -rf $res ; cp -a $res_bak $res
   [ "$2" = "" ] && exit 1
   name="$2"
+  $name -2 $res/001.png # warmup
   launch() { time -p $name "$@" ; }
   command -v taskset && launch() { time -p taskset -c 2 $name "$@" ; }
-  launch -2 $res/001.png # warmup
   launch() { hyperfine --shell /bin/bash --style basic --metrics time_wall_clock:s -r 2 "$name $*" ; }
   launch() { hyperfine -r 5 "$name $*" ; }
   # > png and enwik8 zip
-  launch -3 $res/006.zip
-  launch -6 $res/006.zip
-  launch -6 $res/007.png
-  launch -6 $res/001.png
   launch -3 $res/001.png
+  launch -6 $res/001.png
+  launch -2 $res/002.png
   launch -6 $res/005.tgz
-  launch -2 $res/012.png
-  launch -8 $res/013.png
+  launch -3 $res/006.zip
+  # launch -6 $res/006.zip
+  launch -5 $res/007.png
+  launch -8 $res/008.png
+  # > jpeg lossless transcode
+  $name --as cwebp -lossless -crop 700 640 128 256 $res/002.png -o $res/102.webp
+  $name --as dwebp $res/102.webp -o $res/102.png
+  $name --as cjpegli -p 0 -q 80 $res/102.png $res/102.jpg
+  $name --as cjpegli -p 0 -q 75 $res/002.png $res/002.jpg
+  $name --as cjpegli -p 0 -q 80 $res/003.png $res/003.jpg
+  $name --as cjpegli -p 0 -q 80 $res/007.png $res/007.jpg
+  $name --as cjpegli -p 0 -q 95 $res/008.png $res/008.jpg
+  cp /media/kkocdko/KK_TMP_1/guanggu-circle.jpg $res/201.jpg
+  jpg_hash() { $name --as djpegli $1 "$1".png ; md5sum < "$1".png ; }
+  jpg_launch() {
+    hash_i=$(jpg_hash $1)
+    launch -o "$1".o.jpg $1
+    # hyperfine -r 5 --prepare "cp $1 $1.o.jpg" "ect_fhanau_70cd650 -progressive $1.o.jpg"
+    hash_o=$(jpg_hash "$1".o.jpg)
+    if [ "$hash_i" != "$hash_o" ]; then
+      echo "error: file $i hash i=$hash_i o=$hash_o"
+      exit 1
+    fi
+    ls -l "$1"
+    ls -l "$1".o.jpg
+    echo "====="
+  }
+  # jpg_launch $res/102.jpg
+  jpg_launch $res/002.jpg
+  jpg_launch $res/003.jpg
+  jpg_launch $res/007.jpg
+  jpg_launch $res/008.jpg
+  jpg_launch $res/201.jpg
   # > apk
-  check_zip() { du -sk $1 ; unzip -tq $1 ; unzip -p $1 | sha1sum ; }
   i_apk=~/misc/res/pkgs/android/tasker/tasker.6.2.22.apk
   i_apk=~/misc/res/pkgs/android/wps/wps.16.8.6.v2.apk
   i_apk=$res_bak/004.apk
-  check_zip $i_apk
   export ZIPALIGN_THREADS_COUNT=3 ZIPALIGN_ZOPFLI_LEVEL=6
   launch --as zipalign -z -f -P 4 4 $i_apk $res/y.apk
-  check_zip $res/y.apk
+  zip_hash() { unzip -tqq $1 && unzip -p $1 | $(command -v md5 || echo md5sum) ; }
+  hash_zip_i=$(zip_hash $i_apk)
+  hash_zip_o=$(zip_hash $res/y.apk)
+  if [ "$hash_zip_i" != "$hash_zip_o" ]; then
+    echo "error: hash i=$hash_zip_i o=$hash_zip_o"
+    exit 1
+  fi
+  du -sk $i_apk $res/y.apk
   exit
 fi
 

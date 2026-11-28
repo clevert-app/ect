@@ -1,141 +1,287 @@
 #include "ect_jpeg.h"
 #include "lib/extras/include_jpeglib.h"
 #include "lib/jpegli/bitstream.h"
+#include "lib/jpegli/encode.h"
 #include <algorithm>
+#include <climits>
+#include <csetjmp>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
-
-#if HWY_ONCE
+#include <memory>
+#include <vector>
 
 namespace jpegli {
-void ZigZagShuffleBlocks(j_compress_ptr cinfo);
+void ZigZagShuffleBlocks(j_compress_ptr cinfo); // Defined in jpegli/encode.cc
+} // namespace jpegli
 
-void EstimateScanCosts(j_compress_ptr cinfo, const jpeg_scan_info *scans, size_t count,
-                       const size_t *original_blocks, uint8_t **output, size_t *costs) {
-  auto *m = cinfo->master;
-  ZigZagShuffleBlocks(cinfo);
+namespace {
+
+using Scans = std::vector<jpeg_scan_info>;
+
+jpeg_scan_info MakeScan(int component, int ss, int se, int ah, int al) {
+  return {1, {component}, ss, se, ah, al};
+}
+
+// AC scan boundaries in zigzag order.
+constexpr int kBandEnds[] = {0, 1, 2, 3, 5, 8, 12, 16, 20, 28, 40, 63};
+constexpr int kNumBandEnds = std::size(kBandEnds);
+constexpr int kMaxDepth = 4;
+constexpr unsigned kSampleWidth = 32;
+constexpr unsigned kSampleRun = 16;
+
+// Measured AC scan costs for one component.
+struct ScanCosts {
+  // A zero cost denotes a band that was not probed.
+  size_t initial_cost[kMaxDepth + 1][kNumBandEnds][kNumBandEnds] = {};
+  size_t refine_cost[kMaxDepth + 1][kNumBandEnds][kNumBandEnds] = {};
+
+  void Choose(int component, Scans *scans) const {
+    // The full search table is about 17 KiB. Keep it off the stack.
+    auto plans = std::make_unique<PlanTable>();
+    // Every adjacent band has an initial cost at every depth. Thus all
+    // subplans have a finite cost by the time we consider merging them.
+    for (int bit = kMaxDepth; bit >= 0; --bit) {
+      for (int first = kNumBandEnds - 2; first >= 0; --first) {
+        for (int last = first + 1; last < kNumBandEnds; ++last) {
+          Plan &best = plans->band[bit][first][last];
+          size_t initial = initial_cost[bit][first][last];
+          if (initial != 0) {
+            best = {initial, bit, bit, Decision::kInitial};
+          }
+          size_t refine = refine_cost[bit][first][last];
+          if (refine != 0 && bit < kMaxDepth) {
+            const Plan &coarse = plans->band[bit + 1][first][last];
+            // jpegli schedules refinement scratch space by the initial depth
+            // of the first frequency. Merge only if it is deepest.
+            if (coarse.first_depth == coarse.max_initial_depth &&
+                coarse.cost + refine < best.cost) {
+              best = {coarse.cost + refine, coarse.first_depth, coarse.max_initial_depth,
+                      Decision::kRefine};
+            }
+          }
+          for (int split = first + 1; split < last; ++split) {
+            const Plan &left = plans->band[bit][first][split];
+            const Plan &right = plans->band[bit][split][last];
+            if (left.cost + right.cost < best.cost) {
+              best = {left.cost + right.cost, left.first_depth,
+                      std::max(left.max_initial_depth, right.max_initial_depth), Decision::kSplit,
+                      split};
+            }
+          }
+        }
+      }
+    }
+    // Build the scan list once, after choosing the cheapest plan.
+    AppendScans(*plans, component, 0, 0, kNumBandEnds - 1, scans);
+  }
+
+private:
+  enum class Decision { kInitial, kRefine, kSplit };
+
+  struct Plan {
+    uint64_t cost = UINT64_MAX;
+    int first_depth = 0;
+    int max_initial_depth = 0;
+    Decision decision = Decision::kInitial;
+    int split = 0;
+  };
+
+  struct PlanTable {
+    Plan band[kMaxDepth + 1][kNumBandEnds][kNumBandEnds];
+  };
+
+  static void AppendScans(const PlanTable &plans, int component, int bit, int first, int last,
+                          Scans *scans) {
+    const Plan &plan = plans.band[bit][first][last];
+    JXL_DASSERT(plan.cost != UINT64_MAX);
+    const int ss = kBandEnds[first] + 1;
+    const int se = kBandEnds[last];
+    switch (plan.decision) {
+    case Decision::kInitial:
+      scans->push_back(MakeScan(component, ss, se, 0, bit));
+      break;
+    case Decision::kRefine:
+      AppendScans(plans, component, bit + 1, first, last, scans);
+      scans->push_back(MakeScan(component, ss, se, bit + 1, bit));
+      break;
+    case Decision::kSplit:
+      AppendScans(plans, component, bit, first, plan.split, scans);
+      AppendScans(plans, component, bit, plan.split, last, scans);
+      break;
+    }
+  }
+};
+
+size_t RewindOutput(j_compress_ptr cinfo, uint8_t *output, size_t offset) {
+  jpeg_destination_mgr *dest = cinfo->dest;
+  size_t bytes = dest->next_output_byte - (output + offset);
+  dest->free_in_buffer += bytes;
+  dest->next_output_byte = output + offset;
+  return bytes;
+}
+
+void EstimateScanCosts(j_compress_ptr cinfo, const size_t *original_blocks, ScanCosts *costs) {
+  jpeg_comp_master *m = cinfo->master;
+  jpegli::ZigZagShuffleBlocks(cinfo);
   // Probe images use identical dimensions for every component. Reuse one
   // scratch buffer across all scans, including alternative scans of a band.
   const size_t blocks =
       size_t(cinfo->comp_info[0].width_in_blocks) * cinfo->comp_info[0].height_in_blocks;
   const size_t capacity = blocks * (DCTSIZE2 + 2) + 1;
-  m->token_arrays = Allocate<TokenArray>(cinfo, 1, JPOOL_IMAGE);
+  m->token_arrays = jpegli::Allocate<jpegli::TokenArray>(cinfo, 1, JPOOL_IMAGE);
   auto &array = m->token_arrays[0];
-  array.tokens = Allocate<Token>(cinfo, capacity, JPOOL_IMAGE);
-  auto *refs = Allocate<RefToken>(cinfo, capacity, JPOOL_IMAGE);
-  auto *refbits = Allocate<uint8_t>(cinfo, capacity, JPOOL_IMAGE);
+  array.tokens = jpegli::Allocate<jpegli::Token>(cinfo, capacity, JPOOL_IMAGE);
+  auto *refs = jpegli::Allocate<jpegli::RefToken>(cinfo, capacity, JPOOL_IMAGE);
+  auto *refbits = jpegli::Allocate<uint8_t>(cinfo, capacity, JPOOL_IMAGE);
   m->ac_ctx_offset[0] = 0;
-  m->context_map = m->ac_ctx_offset;
-  m->coding_tables = Allocate<HuffmanCodeTable>(cinfo, 1, JPOOL_IMAGE);
   cinfo->num_scans = 1;
-  for (size_t i = 0; i < count; ++i) {
+  auto measure = [&](const jpeg_scan_info &scan) -> size_t {
     auto &info = m->scan_token_info[0];
     info = {};
-    cinfo->scan_info = &scans[i];
+    cinfo->scan_info = &scan;
     array.num_tokens = 0;
     m->num_tokens = capacity;
     m->next_token = array.tokens;
     m->next_refinement_token = refs;
     m->next_refinement_bit = refbits;
-    TokenizeScan(cinfo, 0, 0, &info);
-    Histogram hist;
-    BuildHistograms(cinfo, &hist);
+    jpegli::TokenizeScan(cinfo, 0, 0, &info);
+    jpegli::Histogram hist;
+    jpegli::BuildHistograms(cinfo, &hist);
     JHUFF_TBL huff{};
-    BuildJpegHuffmanTable(hist, &huff);
-    BuildHuffmanCodeTable(huff, m->coding_tables);
-    // Include byte stuffing, which depends on the actual bits. Use the same
-    // writer as the final JPEG and recycle the memory destination per scan.
-    auto *dest = cinfo->dest;
-    dest->free_in_buffer += dest->next_output_byte - *output;
-    dest->next_output_byte = *output;
-    WriteScanData(cinfo, 0);
-    size_t entropy_bytes = dest->next_output_byte - *output;
-    size_t header = 10 + 4 + 17; // noninterleaved SOS + DHT overhead
-    for (int k = 1; k <= 16; ++k)
-      header += huff.bits[k];
-    const size_t total = original_blocks[scans[i].component_index[0]];
-    costs[i] = header + (uint64_t(entropy_bytes) * total + blocks / 2) / blocks;
+    BuildJpegHuffmanTable(hist, &huff); // Uses the overload in Histogram's namespace.
+    // Count coded bits directly from jpegli's histogram. Byte stuffing is
+    // order-dependent and is measured on the selected full-image scans.
+    size_t bits = m->next_refinement_bit - refbits;
+    size_t symbols = 0;
+    for (size_t len = 1; len <= jpegli::kJpegHuffmanMaxBitLength; ++len) {
+      for (int i = 0; i < huff.bits[len]; ++i) {
+        const int s = huff.huffval[symbols++];
+        bits += hist.count[s] * (len + jpegli::kNumExtraBits[s]);
+      }
+    }
+    const size_t header = 10 + 4 + 17 + symbols; // noninterleaved SOS + DHT
+    const size_t total = original_blocks[scan.component_index[0]];
+    // Pad to a byte once for the full scan, not once per sample.
+    return header + jxl::DivCeil(uint64_t(bits) * total, 8 * blocks);
+  };
+  // Measure each candidate band directly into the search table.
+  for (int i = 0; i < kNumBandEnds - 1; ++i) {
+    for (int j = i + 1; j < kNumBandEnds; ++j) {
+      // Also probe the union of two adjacent bands so an interior boundary
+      // can be omitted without collapsing the entire prefix or suffix.
+      if (i != 0 && j != kNumBandEnds - 1 && j > i + 2)
+        continue;
+      const int ss = kBandEnds[i] + 1, se = kBandEnds[j];
+      for (int c = 0; c < cinfo->num_components; ++c) {
+        for (int b = 0; b <= kMaxDepth; ++b) {
+          if (b > 0)
+            costs[c].refine_cost[b - 1][i][j] = measure(MakeScan(c, ss, se, b, b - 1));
+          const size_t initial = measure(MakeScan(c, ss, se, 0, b));
+          costs[c].initial_cost[b][i][j] = initial;
+          if (m->scan_token_info[0].num_nonzeros == 0) {
+            // Coarser initial scans and their refinements contain only the
+            // same end-of-band run. Keep every DP option at its exact cost.
+            for (int coarse = b + 1; coarse <= kMaxDepth; ++coarse) {
+              costs[c].initial_cost[coarse][i][j] = initial;
+              costs[c].refine_cost[coarse - 1][i][j] = initial;
+            }
+            break;
+          }
+        }
+      }
+    }
   }
   cinfo->scan_info = nullptr;
 }
 
 // Equal-length Huffman codes are interchangeable. Select the ordering that
 // emits fewer stuffed FF bytes, keeping jpegli's lengths and shared tables.
-void WriteOptimizedCoefficients(j_compress_ptr cinfo, uint8_t **output) {
-  auto *m = cinfo->master;
-  ZigZagShuffleBlocks(cinfo);
-  TokenizeJpeg(cinfo);
-  OptimizeHuffmanCodes(cinfo);
-  InitEntropyCoder(cinfo);
-  auto *dest = cinfo->dest;
-  const size_t start = dest->next_output_byte - *output;
-  auto rewind = [&]() {
-    size_t bytes = dest->next_output_byte - (*output + start);
-    dest->free_in_buffer += bytes;
-    dest->next_output_byte = *output + start;
-    return bytes;
-  };
+void OptimizeSymbolOrder(j_compress_ptr cinfo, uint8_t **output) {
+  jpeg_comp_master *m = cinfo->master;
+  const size_t start = cinfo->dest->next_output_byte - *output;
   for (size_t t = 0; t < m->num_huffman_tables; ++t) {
     if (m->slot_id_map[t] < 16)
       continue;
     auto &table = m->huffman_tables[t];
-    JHUFF_TBL original = table, best = table;
-    size_t smallest = SIZE_MAX;
-    for (int order = 0; order < 3; ++order) {
+    auto measure = [&]() {
+      jpegli::BuildHuffmanCodeTable(table, &m->coding_tables[t]);
+      for (int i = 0; i < cinfo->num_scans; ++i) {
+        if (cinfo->scan_info[i].Ss > 0 && m->context_map[m->ac_ctx_offset[i]] == t) {
+          // Code lengths are fixed. Estimate only the order-dependent stuffing
+          // on a prefix, then write the entire scan once with the chosen table.
+          auto &count = m->scan_token_info[i].num_tokens;
+          const size_t full_count = count;
+          count = std::min<size_t>(count, 32768);
+          jpegli::WriteScanData(cinfo, i);
+          count = full_count;
+        }
+      }
+      return RewindOutput(cinfo, *output, start);
+    };
+    const JHUFF_TBL original = table;
+    JHUFF_TBL best = table;
+    size_t smallest = measure();
+    auto try_order = [&](auto reorder) {
       table = original;
       uint8_t *symbols = table.huffval;
       for (int d = 1; d <= 16; ++d) {
         auto *end = symbols + table.bits[d];
-        if (order == 1)
-          std::reverse(symbols, end);
-        if (order == 2 && symbols != end)
-          std::rotate(symbols, symbols + (end - symbols) / 2, end);
+        if (table.bits[d] > 1)
+          reorder(symbols, end);
         symbols = end;
       }
-      BuildHuffmanCodeTable(table, &m->coding_tables[t]);
-      for (int i = 0; i < cinfo->num_scans; ++i)
-        if (cinfo->scan_info[i].Ss > 0 && m->context_map[m->ac_ctx_offset[i]] == t)
-          WriteScanData(cinfo, i);
-      size_t bytes = rewind();
+      if (memcmp(table.huffval, original.huffval, symbols - table.huffval) == 0)
+        return;
+      size_t bytes = measure();
       if (bytes < smallest) {
         smallest = bytes;
         best = table;
       }
+    };
+    try_order([](auto first, auto last) { std::reverse(first, last); });
+    try_order([](auto first, auto last) { std::rotate(first, first + (last - first) / 2, last); });
+    // The magnitude or EOB bits immediately following a code also affect stuffing.
+    for (bool ascending : {true, false}) {
+      try_order([ascending](auto first, auto last) {
+        std::stable_sort(first, last, [ascending](uint8_t a, uint8_t b) {
+          using jpegli::kNumExtraBits;
+          return ascending ? kNumExtraBits[a] < kNumExtraBits[b]
+                           : kNumExtraBits[a] > kNumExtraBits[b];
+        });
+      });
     }
     table = best;
-    BuildHuffmanCodeTable(table, &m->coding_tables[t]);
+    jpegli::BuildHuffmanCodeTable(table, &m->coding_tables[t]);
   }
-  WriteFrameHeader(cinfo);
-  for (int i = 0; i < cinfo->num_scans; ++i) {
-    WriteScanHeader(cinfo, i);
-    WriteScanData(cinfo, i);
-  }
-  WriteOutput(cinfo, {0xff, 0xd9});
-  dest->term_destination(cinfo);
 }
 
-} // namespace jpegli
+// Finish a progressive transcode with coefficients already in zigzag order.
+void FinishProgressive(j_compress_ptr cinfo, uint8_t **output, bool optimize_order) {
+  jpegli::TokenizeJpeg(cinfo);
+  jpegli::OptimizeHuffmanCodes(cinfo);
+  jpegli::InitEntropyCoder(cinfo);
+  if (optimize_order)
+    OptimizeSymbolOrder(cinfo, output);
+  jpegli::WriteFrameHeader(cinfo);
+  for (int i = 0; i < cinfo->num_scans; ++i) {
+    jpegli::WriteScanHeader(cinfo, i);
+    jpegli::WriteScanData(cinfo, i);
+  }
+  jpegli::WriteOutput(cinfo, {0xff, 0xd9});
+  cinfo->dest->term_destination(cinfo);
+  jpegli_abort_compress(cinfo);
+}
 
-#endif
-
-namespace jpegli {
-void WriteOptimizedCoefficients(j_compress_ptr, uint8_t **);
-void EstimateScanCosts(j_compress_ptr, const jpeg_scan_info *, size_t, const size_t *, uint8_t **,
-                       size_t *);
-} // namespace jpegli
-
-namespace {
-
-struct Error {
+struct JpegError {
   jpeg_error_mgr pub;
   jmp_buf jump;
 
-  jpeg_error_mgr *setup() {
+  jpeg_error_mgr *Init() {
     jpeg_std_error(&pub);
     pub.error_exit = [](j_common_ptr c) {
       c->err->output_message(c);
-      longjmp(reinterpret_cast<Error *>(c->err)->jump, 1);
+      longjmp(reinterpret_cast<JpegError *>(c->err)->jump, 1);
     };
     return &pub;
   }
@@ -143,13 +289,14 @@ struct Error {
 
 struct Decoder {
   jpeg_decompress_struct src{};
-  Error error;
-  std::vector<JBLOCKROW> rows[MAX_COMPS_IN_SCAN];
+  JpegError error;
+  jvirt_barray_ptr *coeffs = nullptr;
+  bool zigzagged = false;
   std::vector<jpeg_saved_marker_ptr> markers;
   ~Decoder() { jpeg_destroy_decompress(&src); }
 
-  bool read(const uint8_t *input, size_t size) {
-    src.err = error.setup();
+  bool Read(const uint8_t *input, size_t size) {
+    src.err = error.Init();
     if (setjmp(error.jump))
       return false;
     jpeg_create_decompress(&src);
@@ -163,302 +310,229 @@ struct Decoder {
       return false;
     if (src.num_components < 1 || src.num_components > MAX_COMPS_IN_SCAN)
       return false;
-    auto coeffs = jpeg_read_coefficients(&src);
+    coeffs = jpeg_read_coefficients(&src);
     if (!coeffs || src.err->num_warnings != 0)
       return false;
-    for (int c = 0; c < src.num_components; ++c) {
-      for (JDIMENSION y = 0; y < src.comp_info[c].height_in_blocks; ++y)
-        rows[c].push_back(*src.mem->access_virt_barray(reinterpret_cast<j_common_ptr>(&src),
-                                                       coeffs[c], y, 1, FALSE));
-    }
     // This jpegli version prepends saved markers, including multi-part ICC profiles.
-    for (auto m = src.marker_list; m; m = m->next)
+    for (jpeg_saved_marker_ptr m = src.marker_list; m; m = m->next)
       markers.push_back(m);
     std::reverse(markers.begin(), markers.end());
     return true;
   }
 };
 
-bool tagged(jpeg_saved_marker_ptr m, int app, const char *tag, size_t size) {
+bool HasTag(jpeg_saved_marker_ptr m, int app, const char *tag, size_t size) {
   return m->marker == JPEG_APP0 + app && m->data_length >= size && !memcmp(m->data, tag, size);
 }
 
-using Scans = std::vector<jpeg_scan_info>;
-
-jpeg_scan_info scan(int component, int start, int end, int ah = 0, int al = 0) {
-  jpeg_scan_info s{};
-  s.comps_in_scan = 1;
-  s.component_index[0] = component;
-  s.Ss = start;
-  s.Se = end;
-  s.Ah = ah;
-  s.Al = al;
-  return s;
-}
-
-Scans dc_scans(int components, int group_from) {
-  Scans scans;
-  for (int c = 0; c < components;) {
-    auto s = scan(c, 0, 0);
-    ++c;
-    if (c > group_from) {
-      while (c < components)
-        s.component_index[s.comps_in_scan++] = c++;
+void CopySampleRow(Decoder &in, int c, unsigned y, unsigned rows, JBLOCKROW row) {
+  const size_t samples = rows * kSampleWidth / kSampleRun;
+  size_t width = in.src.comp_info[c].width_in_blocks;
+  size_t total = width * in.src.comp_info[c].height_in_blocks;
+  auto src = reinterpret_cast<j_common_ptr>(&in.src);
+  // Sample short runs throughout the image to retain local end-of-band runs.
+  for (unsigned x = 0; x < kSampleWidth; x += kSampleRun) {
+    size_t i = (y * kSampleWidth + x) / kSampleRun;
+    // Jitter each stratum to avoid aliasing with the block-row width.
+    uint32_t jitter = (uint32_t(i) * 2654435761u) >> 16;
+    size_t pos = ((uint64_t(i) * 65536 + jitter) * total) / (samples * 65536);
+    for (unsigned k = 0; k < kSampleRun; ++k) {
+      size_t j = std::min(pos + k, total - 1);
+      JBLOCKROW from = *in.src.mem->access_virt_barray(src, in.coeffs[c], j / width, 1, FALSE);
+      memcpy(row[x + k], from[j % width], sizeof(JBLOCK));
     }
-    scans.push_back(s);
   }
-  return scans;
 }
 
 struct Encoder {
   jpeg_compress_struct dst{};
-  Error error;
+  JpegError error;
   uint8_t *data = nullptr;
-  unsigned long size = 0;
+  unsigned long size = 0; // Required by jpeg_mem_dest, even where size_t is wider.
+
   ~Encoder() {
     jpeg_destroy_compress(&dst);
     free(data);
   }
 
-  bool write(Decoder &in, const Scans &scans, bool strip, unsigned sample_rows = 0,
-             size_t *costs = nullptr) {
-    dst.err = error.setup();
-    if (setjmp(error.jump))
-      return false;
+  void Init(Decoder &in) {
     jpeg_create_compress(&dst);
     jpeg_mem_dest(&dst, &data, &size);
     jpeg_copy_critical_parameters(&in.src, &dst);
-    // A compact coefficient image lets jpegli measure candidate scans with its
-    // own tokenizer and bit writer. Rates are scaled by the original block counts.
-    constexpr unsigned sample_width = 32;
-    if (sample_rows) {
-      dst.image_width = sample_width * DCTSIZE;
-      dst.image_height = sample_rows * DCTSIZE;
-      for (int c = 0; c < dst.num_components; ++c)
-        dst.comp_info[c].h_samp_factor = dst.comp_info[c].v_samp_factor = 1;
-    }
     dst.optimize_coding = TRUE;
     dst.write_JFIF_header = dst.write_Adobe_marker = FALSE;
-    dst.scan_info = sample_rows || scans.empty() ? nullptr : scans.data();
-    dst.num_scans = sample_rows ? 0 : static_cast<int>(scans.size());
+  }
 
-    // jpegli_finish_compress zigzags these arrays in place. Keep the decoded
-    // coefficients in natural order for subsequent candidates.
-    auto d = reinterpret_cast<j_common_ptr>(&dst);
-    jvirt_barray_ptr copy[MAX_COMPONENTS];
-    for (int c = 0; c < dst.num_components; ++c) {
-      const auto &comp = in.src.comp_info[c];
-      copy[c] = dst.mem->request_virt_barray(
-          d, JPOOL_IMAGE, FALSE, sample_rows ? sample_width : comp.width_in_blocks,
-          sample_rows ? sample_rows : comp.height_in_blocks, comp.v_samp_factor);
-    }
-    dst.mem->realize_virt_arrays(d);
-    for (int c = 0; c < dst.num_components; ++c) {
-      const auto &comp = in.src.comp_info[c];
-      if (sample_rows) {
-        // Stratify over the whole image, keeping short runs of adjacent blocks
-        // together so the probe retains local end-of-band runs.
-        constexpr unsigned run = 8;
-        size_t total = size_t(comp.width_in_blocks) * comp.height_in_blocks;
-        size_t samples = sample_rows * sample_width / run;
-        for (unsigned y = 0; y < sample_rows; ++y) {
-          auto row = *dst.mem->access_virt_barray(d, copy[c], y, 1, TRUE);
-          for (unsigned x = 0; x < sample_width; x += run) {
-            size_t i = (y * sample_width + x) / run;
-            // Jitter each stratum to avoid aliasing with the block-row width.
-            uint32_t jitter = (uint32_t(i) * 2654435761u) >> 16;
-            size_t pos = ((uint64_t(i) * 65536 + jitter) * total) / (samples * 65536);
-            for (unsigned k = 0; k < run; ++k) {
-              size_t j = std::min(pos + k, total - 1);
-              memcpy(row[x + k], in.rows[c][j / comp.width_in_blocks][j % comp.width_in_blocks],
-                     sizeof(JBLOCK));
-            }
-          }
-        }
-      } else {
-        for (JDIMENSION y = 0; y < comp.height_in_blocks; ++y) {
-          auto to = dst.mem->access_virt_barray(d, copy[c], y, 1, TRUE);
-          memcpy(*to, in.rows[c][y], comp.width_in_blocks * sizeof(JBLOCK));
-        }
-      }
-    }
-    if (!sample_rows && scans.empty())
-      jpeg_simple_progression(&dst);
-    jpeg_write_coefficients(&dst, copy);
-    if (sample_rows) {
-      size_t blocks[MAX_COMPS_IN_SCAN];
-      for (int c = 0; c < dst.num_components; ++c)
-        blocks[c] =
-            size_t(in.src.comp_info[c].width_in_blocks) * in.src.comp_info[c].height_in_blocks;
-      jpegli::EstimateScanCosts(&dst, scans.data(), scans.size(), blocks, &data, costs);
-      return true;
-    }
-    for (auto m : in.markers) {
-      if (!strip || tagged(m, 0, "JFIF\0", 5) || tagged(m, 14, "Adobe", 5) ||
-          tagged(m, 2, "ICC_PROFILE\0", 12))
+  void StartTranscode(Decoder &in, bool strip) {
+    jpeg_write_coefficients(&dst, in.coeffs);
+    for (jpeg_saved_marker_ptr m : in.markers) {
+      if (!strip || HasTag(m, 0, "JFIF\0", 5) || HasTag(m, 14, "Adobe", 5) ||
+          HasTag(m, 2, "ICC_PROFILE\0", 12))
         jpeg_write_marker(&dst, m->marker, m->data, m->data_length);
     }
-    if (dst.progressive_mode && !scans.empty())
-      jpegli::WriteOptimizedCoefficients(&dst, &data);
-    else
-      jpeg_finish_compress(&dst);
+  }
+
+  bool EncodeSequential(Decoder &in, bool strip) {
+    JXL_DASSERT(!in.zigzagged);
+    dst.err = error.Init();
+    if (setjmp(error.jump))
+      return false;
+    Init(in);
+    jpegli_set_progressive_level(&dst, 0);
+    StartTranscode(in, strip);
+    jpeg_finish_compress(&dst); // jpegli shuffles the shared coefficients in place.
+    in.zigzagged = true;
+    return dst.err->num_warnings == 0;
+  }
+
+  bool EncodeProgressive(Decoder &in, const Scans &scans, bool strip) {
+    dst.err = error.Init();
+    if (setjmp(error.jump))
+      return false;
+    Init(in);
+    if (scans.empty()) {
+      jpeg_simple_progression(&dst);
+    } else {
+      dst.scan_info = scans.data();
+      dst.num_scans = static_cast<int>(scans.size());
+    }
+    StartTranscode(in, strip);
+    if (!in.zigzagged) {
+      jpegli::ZigZagShuffleBlocks(&dst);
+      in.zigzagged = true;
+    }
+    FinishProgressive(&dst, &data, /*optimize_order=*/!scans.empty());
+    return dst.err->num_warnings == 0;
+  }
+
+  bool Probe(Decoder &in, ScanCosts *costs) {
+    JXL_DASSERT(!in.zigzagged);
+    dst.err = error.Init();
+    if (setjmp(error.jump))
+      return false;
+    Init(in);
+    jpeg_simple_progression(&dst);
+    // Probe about one in sixteen 8x8 blocks, capped for large images.
+    const size_t pixels = size_t(dst.image_width) * dst.image_height;
+    const unsigned rows = std::clamp<size_t>(pixels / (DCTSIZE2 * kSampleWidth * 16), 4, 48);
+    dst.image_width = kSampleWidth * DCTSIZE;
+    dst.image_height = rows * DCTSIZE;
+
+    j_common_ptr common = reinterpret_cast<j_common_ptr>(&dst);
+    jvirt_barray_ptr sample[MAX_COMPS_IN_SCAN];
+    size_t blocks[MAX_COMPS_IN_SCAN];
+    for (int c = 0; c < dst.num_components; ++c) {
+      dst.comp_info[c].h_samp_factor = dst.comp_info[c].v_samp_factor = 1;
+      sample[c] = dst.mem->request_virt_barray(common, JPOOL_IMAGE, FALSE, kSampleWidth, rows, 1);
+      const jpeg_component_info &comp = in.src.comp_info[c];
+      blocks[c] = size_t(comp.width_in_blocks) * comp.height_in_blocks;
+    }
+    dst.mem->realize_virt_arrays(common);
+    jpeg_write_coefficients(&dst, sample);
+    for (int c = 0; c < dst.num_components; ++c) {
+      for (JDIMENSION y = 0; y < rows; ++y)
+        CopySampleRow(in, c, y, rows, *jpegli::GetBlockRow(&dst, c, y));
+    }
+    EstimateScanCosts(&dst, blocks, costs);
     return dst.err->num_warnings == 0;
   }
 };
-// AC scan boundaries in zigzag order. Probe prefixes, suffixes and adjacent bands.
-constexpr int ends[] = {0, 1, 2, 3, 5, 8, 12, 16, 20, 28, 40, 63};
-constexpr int n = std::size(ends);
-constexpr int max_depth = 4;
-struct Costs {
-  size_t bytes[MAX_COMPS_IN_SCAN][2][max_depth + 1][n][n]{};
 
-  void record(const jpeg_scan_info &s, size_t rate) {
-    auto i = std::lower_bound(ends, ends + n, s.Ss - 1) - ends;
-    auto j = std::lower_bound(ends, ends + n, s.Se) - ends;
-    bytes[s.component_index[0]][s.Ah != 0][s.Al][i][j] = rate;
-  }
+int BlocksInMCU(const jpeg_decompress_struct &src, int from) {
+  int blocks = 0;
+  for (int c = from; c < src.num_components; ++c)
+    blocks += src.comp_info[c].h_samp_factor * src.comp_info[c].v_samp_factor;
+  return blocks;
+}
 
-  Scans choose(int components) const {
-    Scans selected;
-    for (int c = 0; c < components; ++c) {
-      struct Plan {
-        uint64_t cost = UINT64_MAX;
-        Scans scans;
-        int first_depth = 0, max_initial_depth = 0;
-      };
-      std::vector<Plan> table((max_depth + 1) * n * n);
-      auto plan = [&](int b, int i, int j) -> Plan & { return table[(b * n + i) * n + j]; };
-      // Each interval can start at bit b, refine a coarser approximation,
-      // or split into two independent intervals at this bit plane.
-      for (int b = max_depth; b >= 0; --b) {
-        for (int i = n - 2; i >= 0; --i) {
-          for (int j = i + 1; j < n; ++j) {
-            auto &p = plan(b, i, j);
-            int first = ends[i] + 1, last = ends[j];
-            size_t base = bytes[c][0][b][i][j];
-            if (base)
-              p = {base, {scan(c, first, last, 0, b)}, b, b};
-            size_t ref = bytes[c][1][b][i][j];
-            if (ref && b < max_depth) {
-              const auto &coarse = plan(b + 1, i, j);
-              // jpegli schedules refinement scratch space by the initial
-              // depth of the first frequency. Merge only if it is deepest.
-              if (coarse.cost != UINT64_MAX && coarse.first_depth == coarse.max_initial_depth &&
-                  coarse.cost + ref < p.cost) {
-                p = coarse;
-                p.cost += ref;
-                p.scans.push_back(scan(c, first, last, b + 1, b));
-              }
-            }
-            for (int k = i + 1; k < j; ++k) {
-              const auto &left = plan(b, i, k), &right = plan(b, k, j);
-              if (left.cost == UINT64_MAX || right.cost == UINT64_MAX ||
-                  left.cost + right.cost >= p.cost)
-                continue;
-              p = left;
-              p.cost += right.cost;
-              p.scans.insert(p.scans.end(), right.scans.begin(), right.scans.end());
-              p.max_initial_depth = std::max(left.max_initial_depth, right.max_initial_depth);
-            }
-          }
-        }
-      }
-      const auto &ac = plan(0, 0, n - 1).scans;
-      selected.insert(selected.end(), ac.begin(), ac.end());
+bool MakeOptimizedScans(Decoder &in, Scans *scans) {
+  const int nc = in.src.num_components;
+  std::vector<ScanCosts> costs(nc);
+  if (!Encoder{}.Probe(in, costs.data()))
+    return false;
+
+  int group_from = BlocksInMCU(in.src, 0) == nc ? 0 : 1;
+  if (BlocksInMCU(in.src, group_from) > C_MAX_BLOCKS_IN_MCU)
+    group_from = nc;
+  for (int c = 0; c < nc; ++c) {
+    if (c <= group_from) {
+      scans->push_back(MakeScan(c, 0, 0, 0, 0));
+    } else {
+      jpeg_scan_info &dc = scans->back();
+      dc.component_index[dc.comps_in_scan++] = c;
     }
-    // Put all first scans before refinements, then refine all components one
-    // bit at a time. This also lets jpegli cluster similar Huffman tables.
-    std::stable_sort(selected.begin(), selected.end(), [](const auto &a, const auto &b) {
-      if (!a.Ah || !b.Ah)
-        return !a.Ah && b.Ah;
-      return a.Ah > b.Ah;
-    });
-    return selected;
   }
-};
-} // namespace
+  size_t num_dc_scans = scans->size();
+  for (int c = 0; c < nc; ++c)
+    costs[c].Choose(c, scans);
+  // Send all first scans before refining, in descending bit-plane order.
+  std::stable_sort(scans->begin() + num_dc_scans, scans->end(), [](const auto &a, const auto &b) {
+    if (a.Ah == 0 || b.Ah == 0)
+      return a.Ah < b.Ah;
+    return a.Ah > b.Ah;
+  });
+  return true;
+}
 
-int ect_jpeg(const uint8_t *input, size_t size, int level, bool strip, std::vector<uint8_t> &best) {
-  Decoder in;
-  if (!in.read(input, size))
-    return 1;
+bool CanTranscode(const Decoder &in) {
   // Trailers (e.g. motion photos) and MPF indexes can refer to file offsets.
   if (in.src.src->bytes_in_buffer != 0)
-    return 0;
-  for (auto m : in.markers)
-    if (tagged(m, 2, "MPF\0", 4))
-      return 0;
+    return false;
+  for (jpeg_saved_marker_ptr m : in.markers)
+    if (HasTag(m, 2, "MPF\0", 4))
+      return false;
 
   const int nc = in.src.num_components;
   // jpegli normalizes single-component sampling to 1x1 on write.
   if (nc == 1 && (in.src.comp_info[0].h_samp_factor != 1 || in.src.comp_info[0].v_samp_factor != 1))
-    return 0;
+    return false;
   // A DQT slot may be redefined after a component has latched its table.
-  // jpegli copies the final slots on transcode. Keep such originals intact.
+  // jpegli copies the final slots on transcode.
   for (int c = 0; c < nc; ++c) {
-    const auto &comp = in.src.comp_info[c];
-    const auto *slot = in.src.quant_tbl_ptrs[comp.quant_tbl_no];
+    const jpeg_component_info &comp = in.src.comp_info[c];
+    const JQUANT_TBL *slot = in.src.quant_tbl_ptrs[comp.quant_tbl_no];
     if (!comp.quant_table || !slot ||
         memcmp(comp.quant_table->quantval, slot->quantval, sizeof(slot->quantval)))
-      return 0;
-  }
-  auto trial = [&](const Scans &scans) {
-    Encoder out;
-    if (!out.write(in, scans, strip))
       return false;
-    if (out.size < (best.empty() ? size : best.size()))
-      best.assign(out.data, out.data + out.size);
-    return true;
-  };
-  auto blocks_in_group = [&](int from) {
-    int blocks = 0;
-    for (int c = from; c < nc; ++c)
-      blocks += in.src.comp_info[c].h_samp_factor * in.src.comp_info[c].v_samp_factor;
-    return blocks;
-  };
-  const bool small = size_t(in.src.image_width) * in.src.image_height < 65536;
-  if ((level < 3 || small) && (nc == 1 || blocks_in_group(0) <= C_MAX_BLOCKS_IN_MCU)) {
-    auto seq = dc_scans(nc, 0);
-    seq[0].Se = 63;
-    if (!trial(seq))
-      return 1;
   }
-  if (level < 3 || small) {
-    // Level zero is sequential in this jpegli build. Ask explicitly for
-    // the library's progressive script instead of repeating that candidate.
-    return trial({}) ? 0 : 1;
+  return true;
+}
+
+} // namespace
+
+int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *out_size,
+             unsigned _mode, bool strip) {
+  *out_buf = nullptr;
+  *out_size = 0;
+  if (!in_buf || in_size == 0 || in_size > ULONG_MAX)
+    return 1;
+
+  Decoder decoder;
+  if (!decoder.Read(in_buf, in_size))
+    return 1;
+  if (!CanTranscode(decoder))
+    return 1;
+
+  Scans scans;
+
+  Encoder sequential;
+  if (decoder.src.image_width * decoder.src.image_height < 65536) {
+    const bool can_interleave = BlocksInMCU(decoder.src, 0) <= C_MAX_BLOCKS_IN_MCU;
+    if (decoder.src.num_components == 1 || can_interleave) {
+      if (!sequential.EncodeSequential(decoder, strip))
+        return 1;
+    }
+  } else if (!MakeOptimizedScans(decoder, &scans)) {
+    return 1;
   }
 
-  auto costs = std::make_unique<Costs>();
-  // For each cutoff measure the low and high bands, plus narrow bands
-  // between consecutive cutoffs. Measure every distinct scan only once.
-  Scans probes;
-  for (unsigned i = 0; i + 1 < std::size(ends); ++i) {
-    for (unsigned j = i + 1; j < std::size(ends); ++j) {
-      if (i != 0 && ends[j] != 63 && j != i + 1)
-        continue;
-      for (int c = 0; c < nc; ++c) {
-        for (int b = 0; b <= max_depth; ++b) {
-          probes.push_back(scan(c, ends[i] + 1, ends[j], 0, b));
-          if (b > 0)
-            probes.push_back(scan(c, ends[i] + 1, ends[j], b, b - 1));
-        }
-      }
-    }
-  }
-  {
-    Encoder sample;
-    std::vector<size_t> rates(probes.size());
-    if (!sample.write(in, probes, true, 48, rates.data()))
-      return 1;
-    for (size_t i = 0; i < probes.size(); ++i)
-      costs->record(probes[i], rates[i]);
-  }
-  Scans ac = costs->choose(nc);
-  int from = blocks_in_group(0) == nc ? 0 : 1;
-  if (blocks_in_group(from) > C_MAX_BLOCKS_IN_MCU)
-    from = nc;
-  Scans scans = dc_scans(nc, from);
-  scans.insert(scans.end(), ac.begin(), ac.end());
-  return trial(scans) ? 0 : 1;
+  Encoder progressive;
+  if (!progressive.EncodeProgressive(decoder, scans, strip))
+    return 1;
+
+  Encoder &best = sequential.data && sequential.size <= progressive.size ? sequential : progressive;
+  *out_buf = best.data;
+  *out_size = best.size;
+  best.data = nullptr;
+  return 0;
 }
