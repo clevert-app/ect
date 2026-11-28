@@ -1,8 +1,5 @@
 #pragma once
-
 #include <cstddef>
 #include <cstdint>
-#include <vector>
-
-// Returns an empty result if the original should be kept.
-int ect_jpeg(const uint8_t *input, size_t size, int level, bool strip, std::vector<uint8_t> &best);
+int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *out_size,
+             unsigned mode, bool strip);

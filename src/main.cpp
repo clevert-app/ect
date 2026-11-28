@@ -70,7 +70,7 @@ static void show_help(bool is_long_help) {
     "\n"
     "About:\n"
     "  Homepage: https://github.com/clevert-app/ect\n"
-    "  Version: 2.0.1-alpha.7\n"
+    "  Version: 2.0.1-alpha.8\n"
     "  Build date: " __DATE__ " " __TIME__ "\n"
   );
   if (!is_long_help)
@@ -159,7 +159,7 @@ static int gzip_handler(const std::string &input_file, long long input_size, con
   return ZopfliGzip(input_file.c_str(), outname, opt.mode, mt_block, false, true, gzip_name);
 }
 
-static int png_handler(const std::string &input_file, long long input_size, const char *outname) {
+static int png_handler(const std::string &input_file, const char *outname) {
   // origin ect has extra mode support, now removed
   // unsigned _mode = opt.mode;
   // unsigned mode = (opt.mode % 10000) > 9 ? 9 : (opt.mode % 10000);
@@ -207,6 +207,30 @@ static int png_handler(const std::string &input_file, long long input_size, cons
   return 0;
 }
 
+static int jpeg_handler(const std::string &input_file, const char *outname) {
+  uint8_t *in_buf = nullptr;
+  size_t in_size = 0;
+  assert_with_msg(read_file(input_file.c_str(), &in_buf, &in_size) == 0, "read file failed");
+
+  FILE *fd_out = fopen(outname, "wb");
+  assert_with_msg(fd_out, "open output file failed");
+  std::unique_ptr<FILE, decltype(&fclose)> fd_out_(fd_out, fclose);
+  uint8_t *out_buf = nullptr;
+  size_t out_size = 0;
+
+#if defined(ECT_LIBJXL_SUPPORT)
+  int ect_jpeg_code = ect_jpeg(in_buf, in_size, &out_buf, &out_size, opt.mode, opt.strip);
+  assert_with_msg(ect_jpeg_code == 0, "ect_jpeg failed with code %d", ect_jpeg_code);
+  size_t out_write_size = fwrite(out_buf, 1, out_size, fd_out);
+  assert_with_msg(out_write_size == out_size, "write size not match");
+  free(in_buf);
+  free(out_buf);
+#else
+  assert_with_msg(false, "feature disabled");
+#endif
+  return 0;
+}
+
 static int file_handler(const std::string &input_file) {
   std::string e = input_file.substr(input_file.find_last_of(".") + 1); // extension name
   for (char &c : e)
@@ -229,30 +253,9 @@ static int file_handler(const std::string &input_file) {
   } else if (e == "gzip" || e == "gz" || e == "tgz") {
     ret = gzip_handler(input_file, input_size, outname);
   } else if (e == "png") {
-    ret = png_handler(input_file, input_size, outname);
+    ret = png_handler(input_file, outname);
   } else if (e == "jpg" || e == "jpeg") {
-#if defined(ECT_LIBJXL_SUPPORT)
-    uint8_t *buf;
-    size_t size;
-    assert_with_msg(read_file(input_file.c_str(), &buf, &size) == 0, "read file failed");
-    std::unique_ptr<uint8_t, decltype(&free)> input(buf, free);
-    std::vector<uint8_t> best;
-    ret = ect_jpeg(buf, size, opt.mode, opt.strip, best);
-    if (ret == 0 && best.empty()) {
-      if (!opt.quiet)
-        printf("> Keep original JPEG %s\n", input_file.c_str());
-      return 0;
-    }
-    if (ret == 0) {
-      FILE *out = fopen(outname, "wbx");
-      assert_with_msg(out, "cannot create output %s", outname);
-      size_t written = fwrite(best.data(), 1, best.size(), out);
-      if (fclose(out) != 0 || written != best.size()) {
-        unlink(outname);
-        return 1;
-      }
-    }
-#endif
+    ret = jpeg_handler(input_file, outname);
   } else {
     printf("unsupported file extension %s", e.c_str());
     return 0;
@@ -426,7 +429,7 @@ int main(int argc, char *argv[]) {
       show_help(true);
       return 0;
     } else {
-      printf("error on arg %s", arg);
+      printf("error on arg %s\n", arg);
       return 1;
     }
   }

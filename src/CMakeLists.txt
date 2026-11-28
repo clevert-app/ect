@@ -16,7 +16,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-O3" OR NOT CMAKE_C_FLAGS MATCHES "-O3")
 endif()
 
 option(ECT_MULTITHREADING "Enable multithreaded processing support" ON)
-option(ECT_LIBWEBP_SUPPORT "The libwebp support" OFF)
+option(ECT_LIBWEBP_SUPPORT "The libwebp support" ON)
 option(ECT_LIBJXL_SUPPORT "The libjxl (and jpegli) support" ON)
 
 add_executable(ect
