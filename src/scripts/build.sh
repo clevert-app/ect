@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e # -ex
 trap exit INT
-type git tar zstd make cmake ninja nasm > /dev/null
+type git tar cmake ninja > /dev/null
 
 if [ "$1" = fetch ]; then
   # > zlib-ng
@@ -25,13 +25,13 @@ if [ "$1" = fetch ]; then
   # > libwebp
   rm -rf third_party/libwebp
   mkdir -p third_party/libwebp
-  t=third_party/fetch.libwebp_commit_d05ff79d16f4b58d49a3c5f18011baa72e128012.tar.gz
-  [ -e $t ] || curl -o $t -L https://github.com/webmproject/libwebp/archive/d05ff79d16f4b58d49a3c5f18011baa72e128012.tar.gz
+  t=third_party/fetch.libwebp_commit_d7bc35d2a5df1e5dac63c07936acce0f8b20079b.tar.gz
+  [ -e $t ] || curl -o $t -L https://github.com/webmproject/libwebp/archive/d7bc35d2a5df1e5dac63c07936acce0f8b20079b.tar.gz
   tar -xf $t --strip-components 1 -C third_party/libwebp
   for applet in webpinfo cwebp dwebp gif2webp img2webp webpmux; do
     sed -i.bak "s/int main(/int cmd_${applet}_main(/" third_party/libwebp/examples/$applet.c
   done
-  sed -i '/^    find_package(${I_LIB})$/c\    if(I_LIB STREQUAL "JPEG" AND ECT_LIBJXL_SUPPORT)\n      set(JPEG_FOUND TRUE)\n    else()\n      find_package(${I_LIB})\n    endif()' third_party/libwebp/cmake/deps.cmake
+  sed -i.bak 's| find_package(${I_LIB})|if(I_LIB STREQUAL "JPEG" AND ECT_LIBJXL_SUPPORT)\nset(JPEG_FOUND TRUE)\nelse()\nfind_package(${I_LIB})\nendif()|' third_party/libwebp/cmake/deps.cmake
   # > libjxl + jpegli
   rm -rf third_party/libjxl
   mkdir -p third_party/libjxl
@@ -57,21 +57,21 @@ if [ "$1" = fetch ]; then
   cp -a $jpegli_dir/tools/[cd]jpegli.cc $jxl_dir/tools/
   cp -a $jpegli_dir/lib/extras/enc/jpegli.* $jxl_dir/lib/extras/enc/
   cp -a $jpegli_dir/lib/extras/dec/jpegli.* $jxl_dir/lib/extras/dec/
-  sed -i -E \
+  sed -i.bak -E \
     -e 's@lib/([^/]*)/(cms|color_encoding|codestream_header|types)\.h@jxl/\2.h@g' \
     -e 's@lib/([^/]*)/(color_encoding_internal|simd_util)\.h@lib/jxl/\2.h@g' \
     -e 's@"lib/base/include_jpeglib\.h"@"lib/extras/include_jpeglib.h"@' \
     -e 's@"lib/base/@"lib/jxl/base/@; s@"lib/extras/xyb_transform\.h"@"lib/jxl/enc_xyb.h"@' \
     -e 's/Jpegli/Jxl/g; s/JPEGLI_/JXL_/g; s/JXL_(ERROR|WARN|TRACE|CHECK)\b/JPEGLI_\1/g' \
     $jxl_dir/lib/extras/*/jpegli.* $jxl_dir/tools/[cd]jpegli.cc $jxl_dir/lib/jpegli/*
-  sed -i 's/} JxlDataType;/& int jpegli_bytes_per_sample(JxlDataType data_type);/' $jxl_dir/lib/include/jxl/types.h
-  sed -i 's|#include "lib/extras/include_jpeglib.h"|& \n #include "lib/jxl/base/common.h" \n namespace jpegli { using namespace jxl; }|' $jxl_dir/lib/jpegli/common.h
-  sed -i \
+  sed -i.bak 's/} JxlDataType;/& int jpegli_bytes_per_sample(JxlDataType data_type);/' $jxl_dir/lib/include/jxl/types.h
+  sed -i.bak 's|#include "lib/extras/include_jpeglib.h"|& \n #include "lib/jxl/base/common.h" \n namespace jpegli { using namespace jxl; }|' $jxl_dir/lib/jpegli/common.h
+  sed -i.bak \
     -e 's/namespace jpegli {/namespace jxl {/' \
     -e 's/jpegli::/jxl::/g' \
     -e 's/namespace jpegli_tools {/& using namespace jpegxl::tools;/' \
     $jxl_dir/lib/extras/*/jpegli.* $jxl_dir/tools/[cd]jpegli.cc
-  sed -i '/^find_package(JPEG)$/c\set(JPEG_FOUND TRUE)\nset(JPEG_LIBRARIES JPEG::JPEG)\nset(JPEG_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}/include/jpegli")' $jxl_dir/lib/jxl_extras.cmake
+  sed -i.bak 's|^find_package(JPEG)|set(JPEG_FOUND TRUE)\nset(JPEG_LIBRARIES JPEG::JPEG)\nset(JPEG_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}/include/jpegli")|' $jxl_dir/lib/jxl_extras.cmake
   echo '
     include(jpegli_lists.cmake)
     add_library(jpegli-static STATIC ${JPEGLI_INTERNAL_JPEGLI_SOURCES} ${JPEGLI_INTERNAL_JPEGLI_WRAPPER_SOURCES})
@@ -93,7 +93,7 @@ if [ "$1" = fetch ]; then
   for applet in jxlinfo cjxl djxl cjpegli djpegli; do
     file=$jxl_dir/tools/$applet.cc
     [ -e $file ] || file=$jxl_dir/tools/${applet}_main.cc
-    sed -i "s/int main(/extern \"C\" int cmd_${applet}_main(/" $file
+    sed -i.bak "s/int main(/extern \"C\" int cmd_${applet}_main(/" $file
   done
   # > finished
   exit
@@ -108,17 +108,17 @@ if [ "$1" = build ]; then
   # export CC="gcc" CXX="g++" CFLAGS="-O3 -flto=auto" LDFLAGS="-Wl,--gc-sections" # gcc
   export CC="clang" CXX="clang++" CFLAGS="-O3 -flto=thin -g" LDFLAGS="-fuse-ld=lld -Wl,--icf=safe"
   if [ "$(uname) $(uname -m)" = "Linux x86_64" ]; then
-    # apt-get install ccache ninja-build nasm
+    # apt-get install ccache cmake ninja-build
     # curl -O -L https://apt.llvm.org/llvm.sh # supports debian 13 and more
     # bash llvm.sh 23 -m https://mirrors.nju.edu.cn/llvm-apt ; apt-get purge --autoremove lldb-23 clangd-23 # or, only install clang-23 lld-23
     export PATH="/usr/lib/llvm-23/bin:$PATH"
     export LDFLAGS="$LDFLAGS -Wl,--gc-sections" # todo: fix ubuntu still link to system zlib
   elif [ "$(uname | cut -d "-" -f 1) $(uname -m)" = "MINGW64_NT x86_64" ]; then
     # C:\msys64\msys2_shell.cmd -clang64 -defterm -here -no-start
-    # pacman --noconfirm -Syu --needed zip zstd $(echo _clang_ccache_make_cmake_ninja_nasm | sed "s/_/ mingw-w64-clang-x86_64-/g")
+    # pacman --noconfirm -Syu --needed $(echo _clang_ccache_cmake_ninja | sed "s/_/ mingw-w64-clang-x86_64-/g")
     export LDFLAGS="$LDFLAGS -static -Wl,--gc-sections -Wl,--as-needed" # static link libc++
   elif [ "$(uname) $(uname -m)" = "Darwin arm64" ]; then
-    # brew install llvm@23 lld@23 cmake ninja nasm
+    # brew install llvm@23 lld@23 cmake ninja
     export PATH="$(brew --prefix llvm@23)/bin:$(brew --prefix lld@23)/bin:$PATH"
     export CFLAGS="$CFLAGS -mcpu=apple-m1 -mmacosx-version-min=14.0" MACOSX_DEPLOYMENT_TARGET=14.0
     export LDFLAGS="$LDFLAGS -Wl,-dead_strip"

@@ -15,15 +15,15 @@ jobs:
           # install toolchain
           curl -O -L https://apt.llvm.org/llvm.sh
           bash llvm.sh 23 # -m https://mirrors.nju.edu.cn/llvm-apt
-          apt-get install zip zstd make cmake ninja-build nasm
+          apt-get install cmake ninja-build
           # build and pack
           cd src
           scripts/build.sh fetch
           scripts/build.sh build
           cd ..
-          mv src/build/ect ect
+          cp src/build/ect ect
           asset_name="linux-x64_$(date -u +%Y%m%d-%H%M).zip"
-          zip -9 $asset_name ect
+          src/build/ect -7 --zip -o $asset_name ect
           echo "ASSET_NAME=$asset_name" >> "$GITHUB_ENV"
           # verify
           uname -a
@@ -45,15 +45,15 @@ jobs:
           # install toolchain
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           rm -rf "$(brew --cache)/api" # much faster than brew update
-          GITHUB_ACTIONS="" brew install llvm@23 lld@23 cmake ninja nasm || true
+          GITHUB_ACTIONS="" brew install llvm@23 lld@23 cmake ninja || true
           # build and pack
           cd src
           scripts/build.sh fetch
           scripts/build.sh build
           cd ..
-          mv src/build/ect ect
+          cp src/build/ect ect
           asset_name="mac-arm64_$(date -u +%Y%m%d-%H%M).zip"
-          zip -9 $asset_name ect
+          src/build/ect -7 --zip -o $asset_name ect
           echo "ASSET_NAME=$asset_name" >> "$GITHUB_ENV"
           # verify
           sw_vers
@@ -73,15 +73,15 @@ jobs:
         shell: C:\msys64\msys2_shell.cmd -clang64 -defterm -here -no-start -use-full-path -eo pipefail {0}
         run: |
           # install toolchain
-          pacman --noconfirm -Sy --needed zip zstd $(echo _clang_ccache_make_cmake_ninja_nasm | sed "s/_/ mingw-w64-clang-x86_64-/g") # without -u is dangerous, only for ci
+          pacman --noconfirm -Sy --needed $(echo _clang_cmake_ninja | sed "s/_/ mingw-w64-clang-x86_64-/g") # without -u is dangerous, only for ci
           # build and pack
           cd src
           scripts/build.sh fetch
           scripts/build.sh build
           cd ..
-          mv src/build/ect.exe ect.exe
+          cp src/build/ect.exe ect.exe
           asset_name="win-x64_$(date -u +%Y%m%d-%H%M).zip"
-          zip -9 $asset_name ect.exe
+          src/build/ect.exe -7 --zip -o $asset_name ect.exe
           echo "ASSET_NAME=$asset_name" >> "$GITHUB_ENV"
           # verify
           uname -a

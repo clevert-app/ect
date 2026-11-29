@@ -44,6 +44,25 @@ hyperfine --metrics time_wall_clock:s,memory_peak_resident --runs 2 --prepare "r
 
 </details>
 
+## Build
+
+This project does not use git submodules. To fetch deps then build:
+
+```sh
+# download deps like libpng and libjxl, then apply patches
+./scripts/build.sh fetch
+# build the project, use clang and llvm by default
+./scripts/build.sh build
+```
+
+With [PGO](https://en.wikipedia.org/wiki/Profile-guided_optimization):
+
+```sh
+./scripts/build.sh build profile-generate
+./scripts/build.sh profile
+./scripts/build.sh build profile-use
+```
+
 ## License
 
 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt)
