@@ -2,6 +2,7 @@
 #include "lib/extras/include_jpeglib.h"
 #include "lib/jpegli/bitstream.h"
 #include "lib/jpegli/encode.h"
+#include "lib/jxl/base/exif.h"
 #include <algorithm>
 #include <climits>
 #include <csetjmp>
@@ -9,6 +10,9 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace jpegli {
@@ -287,12 +291,18 @@ struct JpegError {
   }
 };
 
+bool HasTag(jpeg_saved_marker_ptr m, int app, const void *tag, size_t size) {
+  return m->marker == JPEG_APP0 + app && m->data_length >= size && !memcmp(m->data, tag, size);
+}
+
 struct Decoder {
   jpeg_decompress_struct src{};
   JpegError error;
   jvirt_barray_ptr *coeffs = nullptr;
   bool zigzagged = false;
   std::vector<jpeg_saved_marker_ptr> markers;
+  jpeg_saved_marker_ptr mpf = nullptr;
+  jpeg_saved_marker_ptr xmp = nullptr;
   ~Decoder() { jpeg_destroy_decompress(&src); }
 
   bool Read(const uint8_t *input, size_t size) {
@@ -314,16 +324,21 @@ struct Decoder {
     if (!coeffs || src.err->num_warnings != 0)
       return false;
     // This jpegli version prepends saved markers, including multi-part ICC profiles.
-    for (jpeg_saved_marker_ptr m = src.marker_list; m; m = m->next)
+    unsigned xmp_count = 0;
+    for (auto m = src.marker_list; m; m = m->next) {
       markers.push_back(m);
+      if (HasTag(m, 2, "MPF\0", 4)) {
+        if (mpf)
+          return false;
+        mpf = m;
+      }
+      if (HasTag(m, 1, jpegli::kXMPTag, sizeof(jpegli::kXMPTag)))
+        xmp = ++xmp_count == 1 ? m : nullptr;
+    }
     std::reverse(markers.begin(), markers.end());
     return true;
   }
 };
-
-bool HasTag(jpeg_saved_marker_ptr m, int app, const char *tag, size_t size) {
-  return m->marker == JPEG_APP0 + app && m->data_length >= size && !memcmp(m->data, tag, size);
-}
 
 void CopySampleRow(Decoder &in, int c, unsigned y, unsigned rows, JBLOCKROW row) {
   const size_t samples = rows * kSampleWidth / kSampleRun;
@@ -367,7 +382,7 @@ struct Encoder {
     jpeg_write_coefficients(&dst, in.coeffs);
     for (jpeg_saved_marker_ptr m : in.markers) {
       if (!strip || HasTag(m, 0, "JFIF\0", 5) || HasTag(m, 14, "Adobe", 5) ||
-          HasTag(m, 2, "ICC_PROFILE\0", 12))
+          HasTag(m, 2, jpegli::kIccProfileTag, sizeof(jpegli::kIccProfileTag)))
         jpeg_write_marker(&dst, m->marker, m->data, m->data_length);
     }
   }
@@ -474,14 +489,7 @@ bool MakeOptimizedScans(Decoder &in, Scans *scans) {
   return true;
 }
 
-bool CanTranscode(const Decoder &in) {
-  // Trailers (e.g. motion photos) and MPF indexes can refer to file offsets.
-  if (in.src.src->bytes_in_buffer != 0)
-    return false;
-  for (jpeg_saved_marker_ptr m : in.markers)
-    if (HasTag(m, 2, "MPF\0", 4))
-      return false;
-
+bool EncodeImage(Decoder &in, bool strip, Encoder &best) {
   const int nc = in.src.num_components;
   // jpegli normalizes single-component sampling to 1x1 on write.
   if (nc == 1 && (in.src.comp_info[0].h_samp_factor != 1 || in.src.comp_info[0].v_samp_factor != 1))
@@ -495,6 +503,144 @@ bool CanTranscode(const Decoder &in) {
         memcmp(comp.quant_table->quantval, slot->quantval, sizeof(slot->quantval)))
       return false;
   }
+
+  Scans scans;
+  Encoder sequential;
+  if (in.src.image_width * in.src.image_height < 65536) {
+    const bool can_interleave = BlocksInMCU(in.src, 0) <= C_MAX_BLOCKS_IN_MCU;
+    if (in.src.num_components == 1 || can_interleave) {
+      if (!sequential.EncodeSequential(in, strip))
+        return false;
+    }
+  } else if (!MakeOptimizedScans(in, &scans)) {
+    return false;
+  }
+
+  if (!best.EncodeProgressive(in, scans, strip))
+    return false;
+
+  if (sequential.data && sequential.size <= best.size) {
+    std::swap(best.data, sequential.data);
+    std::swap(best.size, sequential.size);
+  }
+  return true;
+}
+
+// Edit only the decimal length in Google's standard XMP GainMap item. For
+// other serializations keep the original secondary and its directory intact.
+bool UpdateGainMapLength(jpeg_saved_marker_ptr xmp, size_t old_size, size_t new_size) {
+  std::string packet(reinterpret_cast<const char *>(xmp->data), xmp->data_length);
+  constexpr std::string_view semantic = "Item:Semantic=\"GainMap\"";
+  const size_t gain = packet.find(semantic);
+  if (gain == packet.npos || packet.find(semantic, gain + 1) != packet.npos ||
+      packet.find("<!") != packet.npos || // comments, CDATA or declarations
+      packet.find("xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"") ==
+          packet.npos ||
+      packet.find("xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"") == packet.npos)
+    return false;
+  const size_t start = packet.rfind('<', gain), end = packet.find("/>", gain);
+  const size_t directory = packet.rfind("<Container:Directory>", gain);
+  const size_t close = packet.find("</Container:Directory>", directory);
+  if (start == packet.npos || end == packet.npos || close == packet.npos || close <= end)
+    return false;
+
+  // Match this one self-closing item, allowing any attribute order and XML whitespace.
+  const std::string length = "Item:Length=\"" + std::to_string(old_size) + '"';
+  std::istringstream fields(packet.substr(start, end - start));
+  std::string tag, attrs[3], extra;
+  const std::string_view expected[] = {semantic, "Item:Mime=\"image/jpeg\"", length};
+  if (!(fields >> tag >> attrs[0] >> attrs[1] >> attrs[2]) || fields >> extra ||
+      tag != "<Container:Item" ||
+      !std::is_permutation(std::begin(attrs), std::end(attrs), expected))
+    return false;
+  const std::string replacement = "Item:Length=\"" + std::to_string(new_size) + '"';
+  packet.replace(packet.find(length, start), length.size(), replacement);
+  // The candidate is smaller, so the saved marker allocation is sufficient.
+  memcpy(xmp->data, packet.data(), packet.size());
+  xmp->data_length = packet.size();
+  return true;
+}
+
+// Locate the TIFF header in the actual JPEG stream. A saved APP2 marker
+// contains its payload, but not the file position used by MPEntry offsets.
+size_t MpfTiffOffset(const uint8_t *jpeg, size_t size) {
+  size_t pos = 2; // SOI
+  while (pos < size && jpeg[pos] == 0xff) {
+    while (pos < size && jpeg[pos] == 0xff)
+      ++pos;
+    if (size - pos < 3)
+      break;
+    const int marker = jpeg[pos++];
+    if (marker == 0xda || marker == 0xd9)
+      break;
+    const size_t len = LoadBE16(jpeg + pos);
+    if (len < 2 || len > size - pos)
+      break;
+    if (marker == JPEG_APP0 + 2 && len >= 6 && !memcmp(jpeg + pos + 2, "MPF\0", 4))
+      return pos + 6;
+    pos += len;
+  }
+  return 0;
+}
+
+// MPF stores TIFF offsets relative to the APP2 TIFF header. Each MPEntry
+// contains the image size at +4 and its offset at +8.
+bool EncodeMpfPair(Decoder &base, const uint8_t *input, size_t base_size, size_t gain_size,
+                   Encoder &out) {
+  const auto mpf = base.mpf;
+  const std::vector<uint8_t> tiff(mpf->data + 4, mpf->data + mpf->data_length);
+  const size_t count = jxl::FindExifTagPosition(tiff, 0xb001); // NumberOfImages
+  const size_t table = jxl::FindExifTagPosition(tiff, 0xb002); // MPEntry
+  if (!count || !table)
+    return false;
+  const bool little = tiff[0] == 'I';
+  auto get16 = little ? LoadLE16 : LoadBE16;
+  auto get32 = little ? LoadLE32 : LoadBE32;
+  // NumberOfImages is one LONG; MPEntry is two 16-byte records of TIFF type UNDEFINED.
+  if (get16(&tiff[count]) != 4 || get32(&tiff[count + 2]) != 1 || get32(&tiff[count + 6]) != 2 ||
+      get16(&tiff[table]) != 7 || get32(&tiff[table + 2]) != 32)
+    return false;
+  const size_t entries = get32(&tiff[table + 6]);
+  const size_t ifd = get32(tiff.data() + 4);
+  const size_t ifd_end = ifd + 2 + 12 * get16(&tiff[ifd]) + 4;
+  if (entries < ifd_end || entries > tiff.size() || tiff.size() - entries < 32)
+    return false;
+  const size_t origin = MpfTiffOffset(input, base_size);
+  const uint8_t *first = &tiff[entries], *second = first + 16;
+  // Pixel files can have a stale primary size. Use the decoded EOI and the secondary entry.
+  if (!origin || get32(first + 8) != 0 || get32(second + 4) != gain_size ||
+      get32(second + 8) != base_size - origin)
+    return false;
+
+  const uint8_t *gain_data = input + base_size;
+  Encoder candidate;
+  { // Release the gain map coefficients before encoding the primary image.
+    Decoder gain;
+    if (!gain.Read(gain_data, gain_size) || gain.src.src->bytes_in_buffer)
+      return false;
+    if (base.xmp && !gain.mpf && EncodeImage(gain, false, candidate) &&
+        candidate.size < gain_size && UpdateGainMapLength(base.xmp, gain_size, candidate.size)) {
+      gain_data = candidate.data;
+      gain_size = candidate.size;
+    }
+  }
+  if (!EncodeImage(base, false, out) || out.size > UINT32_MAX || gain_size > ULONG_MAX - out.size)
+    return false;
+
+  const size_t new_origin = MpfTiffOffset(out.data, out.size);
+  if (!new_origin)
+    return false;
+  uint8_t *entry = out.data + new_origin + entries;
+  auto put32 = little ? StoreLE32 : StoreBE32;
+  put32(out.size, entry + 4);
+  put32(gain_size, entry + 16 + 4);
+  put32(out.size - new_origin, entry + 16 + 8);
+  auto *joined = static_cast<uint8_t *>(realloc(out.data, out.size + gain_size));
+  if (!joined)
+    return false;
+  out.data = joined;
+  memcpy(out.data + out.size, gain_data, gain_size);
+  out.size += gain_size;
   return true;
 }
 
@@ -510,29 +656,16 @@ int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *o
   Decoder decoder;
   if (!decoder.Read(in_buf, in_size))
     return 1;
-  if (!CanTranscode(decoder))
-    return 1;
 
-  Scans scans;
-
-  Encoder sequential;
-  if (decoder.src.image_width * decoder.src.image_height < 65536) {
-    const bool can_interleave = BlocksInMCU(decoder.src, 0) <= C_MAX_BLOCKS_IN_MCU;
-    if (decoder.src.num_components == 1 || can_interleave) {
-      if (!sequential.EncodeSequential(decoder, strip))
-        return 1;
-    }
-  } else if (!MakeOptimizedScans(decoder, &scans)) {
+  const size_t tail = decoder.src.src->bytes_in_buffer;
+  Encoder out;
+  if (decoder.mpf) {
+    if (strip || !tail || !EncodeMpfPair(decoder, in_buf, in_size - tail, tail, out))
+      return 1;
+  } else if (tail || !EncodeImage(decoder, strip, out)) {
     return 1;
   }
-
-  Encoder progressive;
-  if (!progressive.EncodeProgressive(decoder, scans, strip))
-    return 1;
-
-  Encoder &best = sequential.data && sequential.size <= progressive.size ? sequential : progressive;
-  *out_buf = best.data;
-  *out_size = best.size;
-  best.data = nullptr;
+  *out_size = out.size;
+  std::swap(*out_buf, out.data);
   return 0;
 }
