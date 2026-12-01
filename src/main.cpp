@@ -5,7 +5,6 @@
 #include "zipalign/ZipAlign.h"
 #include "zipalign/ZipFile.h"
 #include "zopfli/zopfli_gzip.h"
-#include <atomic>
 #include <cassert>
 #include <climits>
 #include <cstdint>
@@ -78,7 +77,8 @@ static void show_help(bool is_long_help) {
   printf(
     "Details:\n"
     "  Compression level:\n"
-    "    JPEG optimizes the original DCT coefficients. Level 3 and above search progressive scans.\n"
+    "    Options -2 to -9 set compression level. The default is 3.\n"
+    "    JPEG does not affected by this.\n"
     "  PNG filter:\n"
     "    The PNG format allows different filters for each scanline.\n"
     "    In --png-filter N option, 0-4 use fixed filter N for whole image.\n"
@@ -115,36 +115,34 @@ static void print_savings(size_t input_size, size_t output_size, const char *out
 }
 
 static int zip_handler(const std::vector<std::string> &list, bool recompress, const char *outname) {
-  using namespace android;
-  const int zout_flags = ZipFile::kOpenReadWrite | ZipFile::kOpenCreate | ZipFile::kOpenTruncate;
-  int ret = 0;
-  // create new zip with files in list
-  if (!recompress) {
-    ZipFile zout;
-    ret = zout.open(outname, zout_flags);
-    assert_with_msg(ret == OK, "unable to open zip file %s", outname);
-    for (const std::string &input_file : list) {
-      // todo: fit --mt-zip
-      uint8_t *in_buf = nullptr;
-      size_t in_size = 0;
-      assert_with_msg(read_file(input_file.c_str(), &in_buf, &in_size) == 0, "read file failed");
-      std::unique_ptr<uint8_t, decltype(&free)> in_buf_(in_buf, free);
-      uint8_t *out_buf = nullptr;
-      size_t out_size = 0;
-      ZopfliBuffer(opt.mode, 1, in_buf, in_size, &out_buf, &out_size);
-      std::unique_ptr<uint8_t, decltype(&free)> out_buf_(out_buf, free);
-      int method = ZipEntry::kCompressDeflated;
-      assert_with_msg(out_size < UINT32_MAX, "invalid call");
-      uint64_t compressed_info = (uint64_t)crc32(0L, in_buf, in_size) << 32 | out_size;
-      ret = zout.add(out_buf, in_size, input_file.c_str(), method, nullptr, compressed_info);
-      assert_with_msg(ret == OK, "add zip entry failed");
-    }
-    return 0;
+  if (recompress) {
+    // want to recompress, use zipalign without align
+    assert_with_msg(recompress && list.size() == 1, "invalid call");
+    const char *input_name = list[0].c_str();
+    return android::process(input_name, outname, 4, true, true, false, 4096, opt.compress_stored);
   }
-  // want to recompress, use zipalign without align
-  assert_with_msg(recompress && list.size() == 1, "invalid call");
-  const char *input_name = list[0].c_str();
-  return android::process(input_name, outname, 4, true, true, false, 4096, opt.compress_stored);
+  // create new zip with files in list
+  using android::ZipFile, android::ZipEntry;
+  const int zout_flags = ZipFile::kOpenReadWrite | ZipFile::kOpenCreate | ZipFile::kOpenTruncate;
+  ZipFile zout;
+  assert_with_msg(zout.open(outname, zout_flags) == 0, "unable to open zip file %s", outname);
+  for (const std::string &input_file : list) {
+    // todo: fit --mt-zip
+    uint8_t *in_buf = nullptr;
+    size_t in_size = 0;
+    assert_with_msg(read_file(input_file.c_str(), &in_buf, &in_size) == 0, "read file failed");
+    std::unique_ptr<uint8_t, decltype(&free)> in_buf_(in_buf, free);
+    uint8_t *out_buf = nullptr;
+    size_t out_size = 0;
+    ZopfliBuffer(opt.mode, 1, in_buf, in_size, &out_buf, &out_size);
+    std::unique_ptr<uint8_t, decltype(&free)> out_buf_(out_buf, free);
+    assert_with_msg(out_size < UINT32_MAX, "invalid call");
+    int method = ZipEntry::kCompressDeflated;
+    uint64_t compressed_info = (uint64_t)crc32(0L, in_buf, in_size) << 32 | out_size;
+    int ret = zout.add(out_buf, in_size, input_file.c_str(), method, nullptr, compressed_info);
+    assert_with_msg(ret == 0, "add zip entry failed");
+  }
+  return 0;
 }
 
 static int gzip_handler(const std::string &input_file, long long input_size, const char *outname) {
