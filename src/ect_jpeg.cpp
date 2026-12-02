@@ -2,6 +2,7 @@
 #include "lib/extras/include_jpeglib.h"
 #include "lib/jpegli/bitstream.h"
 #include "lib/jpegli/encode.h"
+#include "lib/jxl/base/exif.h"
 #include <algorithm>
 #include <climits>
 #include <csetjmp>
@@ -9,6 +10,9 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace jpegli {
@@ -287,12 +291,19 @@ struct JpegError {
   }
 };
 
+bool HasTag(jpeg_saved_marker_ptr m, int app, const void *tag, size_t size) {
+  return m->marker == JPEG_APP0 + app && m->data_length >= size && !memcmp(m->data, tag, size);
+}
+
 struct Decoder {
   jpeg_decompress_struct src{};
   JpegError error;
   jvirt_barray_ptr *coeffs = nullptr;
   bool zigzagged = false;
   std::vector<jpeg_saved_marker_ptr> markers;
+  jpeg_saved_marker_ptr mpf = nullptr;
+  jpeg_saved_marker_ptr xmp = nullptr;
+  bool iso_gain_map = false;
   ~Decoder() { jpeg_destroy_decompress(&src); }
 
   bool Read(const uint8_t *input, size_t size) {
@@ -314,16 +325,23 @@ struct Decoder {
     if (!coeffs || src.err->num_warnings != 0)
       return false;
     // This jpegli version prepends saved markers, including multi-part ICC profiles.
-    for (jpeg_saved_marker_ptr m = src.marker_list; m; m = m->next)
+    unsigned xmp_count = 0;
+    for (jpeg_saved_marker_ptr m = src.marker_list; m; m = m->next) {
       markers.push_back(m);
+      if (HasTag(m, 2, "MPF", 4)) {
+        if (mpf)
+          return false;
+        mpf = m;
+      }
+      if (HasTag(m, 2, "urn:iso:std:iso:ts:21496:-1", 28))
+        iso_gain_map = true;
+      if (HasTag(m, 1, jpegli::kXMPTag, sizeof(jpegli::kXMPTag)))
+        xmp = ++xmp_count == 1 ? m : nullptr;
+    }
     std::reverse(markers.begin(), markers.end());
     return true;
   }
 };
-
-bool HasTag(jpeg_saved_marker_ptr m, int app, const char *tag, size_t size) {
-  return m->marker == JPEG_APP0 + app && m->data_length >= size && !memcmp(m->data, tag, size);
-}
 
 void CopySampleRow(Decoder &in, int c, unsigned y, unsigned rows, JBLOCKROW row) {
   const size_t samples = rows * kSampleWidth / kSampleRun;
@@ -366,9 +384,10 @@ struct Encoder {
   void StartTranscode(Decoder &in, bool strip) {
     jpeg_write_coefficients(&dst, in.coeffs);
     for (jpeg_saved_marker_ptr m : in.markers) {
-      if (!strip || HasTag(m, 0, "JFIF\0", 5) || HasTag(m, 14, "Adobe", 5) ||
-          HasTag(m, 2, "ICC_PROFILE\0", 12))
+      if (!strip || HasTag(m, 0, "JFIF", 5) || HasTag(m, 14, "Adobe", 5) ||
+          HasTag(m, 2, "ICC_PROFILE", 12)) {
         jpeg_write_marker(&dst, m->marker, m->data, m->data_length);
+      }
     }
   }
 
@@ -474,28 +493,114 @@ bool MakeOptimizedScans(Decoder &in, Scans *scans) {
   return true;
 }
 
-bool CanTranscode(const Decoder &in) {
-  // Trailers (e.g. motion photos) and MPF indexes can refer to file offsets.
-  if (in.src.src->bytes_in_buffer != 0)
-    return false;
-  for (jpeg_saved_marker_ptr m : in.markers)
-    if (HasTag(m, 2, "MPF\0", 4))
-      return false;
+int UpdateGainMapLength(jpeg_saved_marker_ptr xmp, size_t old_size, size_t new_size) {
+  if (new_size >= old_size)
+    exit(1);
+  std::string_view sv(reinterpret_cast<const char *>(xmp->data), xmp->data_length);
+  std::string_view gain_mark = ":Semantic=\"GainMap\"";
+  size_t gain = sv.find(gain_mark);
+  if (gain == sv.npos || sv.find(gain_mark, gain + 1) != sv.npos)
+    return 0x100;
+  size_t tag_begin = sv.rfind('<', gain);
+  size_t tag_end = sv.find('>', gain);
+  if (tag_begin == sv.npos || tag_end == sv.npos)
+    return 0x200;
+  std::string_view tag = sv.substr(tag_begin, tag_end - tag_begin + 1);
+  std::string_view len_mark = ":Length=\"";
+  size_t n_begin = tag.find(len_mark);
+  if (n_begin == tag.npos)
+    return 0x300;
+  n_begin += len_mark.size();
+  size_t n_end = tag.find("\"", n_begin);
+  if (n_end == tag.npos || n_end == n_begin)
+    return 0x400;
+  char *n_begin_p = reinterpret_cast<char *>(xmp->data + tag_begin + n_begin);
+  size_t n_got = (size_t)std::strtol(n_begin_p, nullptr, 10);
+  if (n_got != old_size)
+    return 0x500;
+  std::memset(n_begin_p, ' ', n_end - n_begin + 1); // overwrite the end quote
+  int n_w = std::snprintf(n_begin_p, n_end - n_begin + 1, "%zu", new_size);
+  if (n_w <= 0)
+    return 0x600;
+  n_begin_p[n_w] = '"';
+  // printf(">>> [%.*s]\n", int(n_end - n_begin + 8), n_begin_p - 4);
+  return 0;
+}
 
-  const int nc = in.src.num_components;
-  // jpegli normalizes single-component sampling to 1x1 on write.
-  if (nc == 1 && (in.src.comp_info[0].h_samp_factor != 1 || in.src.comp_info[0].v_samp_factor != 1))
-    return false;
-  // A DQT slot may be redefined after a component has latched its table.
-  // jpegli copies the final slots on transcode.
-  for (int c = 0; c < nc; ++c) {
-    const jpeg_component_info &comp = in.src.comp_info[c];
-    const JQUANT_TBL *slot = in.src.quant_tbl_ptrs[comp.quant_tbl_no];
-    if (!comp.quant_table || !slot ||
-        memcmp(comp.quant_table->quantval, slot->quantval, sizeof(slot->quantval)))
-      return false;
+// Locate the TIFF header in the actual JPEG stream. A saved APP2 marker
+// contains its payload, but not the file position used by MPEntry offsets.
+struct HdrOffsets {
+  size_t mpf = 0;      // TIFF header
+  size_t vivid = 0;    // APP8 marker start
+  size_t app_size = 2; // SOI plus APP segments
+};
+
+HdrOffsets FindHdrOffsets(const uint8_t *buf, size_t size) {
+  HdrOffsets offsets;
+  size_t pos = 2; // SOI
+  while (pos < size && buf[pos] == 0xff) {
+    while (pos < size && buf[pos] == 0xff)
+      ++pos;
+    if (size - pos < 3)
+      break;
+    const int marker = buf[pos++];
+    if (marker == 0xda || marker == 0xd9)
+      break;
+    const size_t len = LoadBE16(buf + pos);
+    if (len < 2 || len > size - pos)
+      break;
+    if (marker == JPEG_APP0 + 2 && len >= 6 && !memcmp(buf + pos + 2, "MPF", 4))
+      offsets.mpf = pos + 6;
+    if (marker >= JPEG_APP0 && marker <= JPEG_APP0 + 15)
+      offsets.app_size += len + 2;
+    if (marker == JPEG_APP0 + 8 && len >= 26 && !memcmp(buf + pos + 2, "ITUT35", 6) &&
+        buf[pos + 2 + 11] == 2 && buf[pos + 2 + 12] == 1)
+      offsets.vivid = pos - 2;
+    pos += len;
   }
-  return true;
+  return offsets;
+}
+
+int EncodeImage(Decoder &dec, bool strip, uint8_t **out_buf, size_t *out_size) {
+  // we cannot preserve non-1x1 sampling factors for a single component
+  // because jpegli forces them to 1x1 when writing coefficients
+  if (dec.src.num_components == 1)
+    if (dec.src.comp_info[0].h_samp_factor != 1 || dec.src.comp_info[0].v_samp_factor != 1)
+      return 0x10;
+  // a DQT marker can redefine a slot after a component has latched its table
+  // jpeg_copy_critical_parameters() copies the final slot values
+  // so each component's saved table must still match its slot.
+  for (int c = 0; c < dec.src.num_components; c++) {
+    jpeg_component_info &comp = dec.src.comp_info[c];
+    JQUANT_TBL *slot = dec.src.quant_tbl_ptrs[comp.quant_tbl_no];
+    if (!comp.quant_table || !slot)
+      return 0x10;
+    if (memcmp(comp.quant_table->quantval, slot->quantval, sizeof(slot->quantval)))
+      return 0x10;
+  }
+
+  Scans scans;
+
+  Encoder sequential;
+  if (dec.src.image_width * dec.src.image_height < 65536) {
+    bool can_interleave = BlocksInMCU(dec.src, 0) <= C_MAX_BLOCKS_IN_MCU;
+    if (dec.src.num_components == 1 || can_interleave)
+      if (!sequential.EncodeSequential(dec, strip))
+        return 0x20;
+  } else {
+    if (!MakeOptimizedScans(dec, &scans))
+      return 0x20;
+  }
+
+  Encoder progressive;
+  if (!progressive.EncodeProgressive(dec, scans, strip))
+    return 0x30;
+
+  Encoder &best = sequential.data && sequential.size <= progressive.size ? sequential : progressive;
+  *out_buf = best.data;
+  *out_size = best.size;
+  best.data = nullptr;
+  return 0;
 }
 
 } // namespace
@@ -505,34 +610,114 @@ int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *o
   *out_buf = nullptr;
   *out_size = 0;
   if (!in_buf || in_size == 0 || in_size > ULONG_MAX)
-    return 1;
+    return 0x1;
+  int ret = 0;
+  Decoder dec;
+  if (!dec.Read(in_buf, in_size))
+    return 0x2;
+  const size_t tail = dec.src.src->bytes_in_buffer;
 
-  Decoder decoder;
-  if (!decoder.Read(in_buf, in_size))
-    return 1;
-  if (!CanTranscode(decoder))
-    return 1;
-
-  Scans scans;
-
-  Encoder sequential;
-  if (decoder.src.image_width * decoder.src.image_height < 65536) {
-    const bool can_interleave = BlocksInMCU(decoder.src, 0) <= C_MAX_BLOCKS_IN_MCU;
-    if (decoder.src.num_components == 1 || can_interleave) {
-      if (!sequential.EncodeSequential(decoder, strip))
-        return 1;
-    }
-  } else if (!MakeOptimizedScans(decoder, &scans)) {
-    return 1;
+  // normal jpeg
+  if (!dec.mpf) {
+    if (tail != 0)
+      return 0x3;
+    return EncodeImage(dec, strip, out_buf, out_size);
   }
 
-  Encoder progressive;
-  if (!progressive.EncodeProgressive(decoder, scans, strip))
-    return 1;
+  // below to process extended jpeg, like hdr
+  // https://developer.android.com/media/platform/hdr-image-format
+  // 1. Google Ultra HDR (JPEG/R), was introduced in 2023
+  // 2. ISO 21496-1, was introduced in 2025
+  // since android 15, will encode 1 + 2
+  if (strip || tail == 0)
+    return 0x3;
+  size_t base_size = in_size - tail;
 
-  Encoder &best = sequential.data && sequential.size <= progressive.size ? sequential : progressive;
-  *out_buf = best.data;
-  *out_size = best.size;
-  best.data = nullptr;
+  // below are ugly checks
+
+  // the MPF stores TIFF offsets relative to the APP2 TIFF header
+  // each MPEntry contains the image size at +4 and its offset at +8
+  const std::vector<uint8_t> tiff(dec.mpf->data + 4, dec.mpf->data + dec.mpf->data_length);
+  const size_t count = jxl::FindExifTagPosition(tiff, 0xb001); // NumberOfImages
+  const size_t table = jxl::FindExifTagPosition(tiff, 0xb002); // MPEntry
+  if (!count || !table)
+    return 0x4;
+  bool little = tiff[0] == 'I';
+  auto get16 = little ? LoadLE16 : LoadBE16;
+  auto get32 = little ? LoadLE32 : LoadBE32;
+  // NumberOfImages is one LONG; MPEntry is two 16-byte records of TIFF type UNDEFINED
+  if (get16(&tiff[count]) != 4 || get32(&tiff[count + 2]) != 1 || get32(&tiff[count + 6]) != 2)
+    return 0x4;
+  if (get16(&tiff[table]) != 7 || get32(&tiff[table + 2]) != 32)
+    return 0x4;
+  const size_t entries = get32(&tiff[table + 6]);
+  const size_t ifd = get32(tiff.data() + 4);
+  const size_t ifd_end = ifd + 2 + 12 * get16(&tiff[ifd]) + 4;
+  if (entries < ifd_end || entries > tiff.size() || tiff.size() - entries < 32)
+    return 0x5;
+  const HdrOffsets offsets = FindHdrOffsets(in_buf, base_size);
+  const uint8_t *first = &tiff[entries];
+  const uint8_t *second = first + 16;
+  // pixel files can have a stale primary size, use the decoded EOI and the secondary entry
+  if (!offsets.mpf || get32(first + 8) != 0)
+    return 0x5;
+  size_t gain_size = get32(second + 4);
+  if (!gain_size || gain_size > tail || get32(second + 8) != base_size - offsets.mpf)
+    return 0x5;
+
+  const uint8_t *trailer = in_buf + base_size + gain_size;
+  const size_t trailer_size = tail - gain_size;
+  // HDR Vivid stores two distances to the gain map, in big endian.
+  if (offsets.vivid && (LoadBE32(in_buf + offsets.vivid + 20) != base_size - offsets.vivid ||
+                        LoadBE32(in_buf + offsets.vivid + 24) != base_size - offsets.app_size))
+    return 0x5;
+
+  // optimize gain map image
+  const uint8_t *gain_buf = in_buf + base_size;
+  Decoder dec_gain;
+  if (!dec_gain.Read(gain_buf, gain_size))
+    return 0x6;
+  if (dec_gain.src.src->bytes_in_buffer != 0)
+    return 0x6;
+  if (!dec.xmp && !dec_gain.iso_gain_map)
+    return 0x6; // at least one
+  uint8_t *gain_out_buf = nullptr;
+  size_t gain_out_size = 0;
+  ret = EncodeImage(dec_gain, false, &gain_out_buf, &gain_out_size);
+  if (ret != 0)
+    return ret;
+  std::unique_ptr<uint8_t, decltype(&free)> gain_out_buf_(gain_out_buf, free);
+  if (gain_out_size < gain_size) {
+    if (dec.xmp) {
+      ret = UpdateGainMapLength(dec.xmp, gain_size, gain_out_size);
+      if (ret != 0)
+        return ret;
+    }
+    gain_buf = gain_out_buf;
+    gain_size = gain_out_size;
+  }
+
+  ret = EncodeImage(dec, false, out_buf, out_size);
+  if (ret != 0)
+    return ret;
+  if (*out_size > UINT32_MAX || gain_size + trailer_size > ULONG_MAX - *out_size)
+    return 0x7;
+
+  const HdrOffsets out = FindHdrOffsets(*out_buf, *out_size);
+  if (!out.mpf || (offsets.vivid && !out.vivid))
+    return 0x8;
+  if (out.vivid) {
+    StoreBE32(*out_size - out.vivid, *out_buf + out.vivid + 20);
+    StoreBE32(*out_size - out.app_size, *out_buf + out.vivid + 24);
+  }
+  uint8_t *entry = *out_buf + out.mpf + entries;
+  auto put32 = little ? StoreLE32 : StoreBE32;
+  put32(*out_size, entry + 4);
+  put32(gain_size, entry + 16 + 4);
+  put32(*out_size - out.mpf, entry + 16 + 8);
+  *out_buf = static_cast<uint8_t *>(realloc(*out_buf, *out_size + gain_size + trailer_size));
+  memcpy(*out_buf + *out_size, gain_buf, gain_size);
+  memcpy(*out_buf + *out_size + gain_size, trailer, trailer_size);
+  *out_size += gain_size + trailer_size;
   return 0;
 }
