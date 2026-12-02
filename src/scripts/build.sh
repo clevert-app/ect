@@ -45,6 +45,7 @@ if [ "$1" = fetch ]; then
     -e '/download_github +(testdata|third_party\/(googletest|zlib|libpng)) /d' \
     third_party/libjxl/deps.sh
   (cd third_party/libjxl ; ./deps.sh ; rm -rf third_party/skcms/profiles/*)
+  sed -i.bak 's|set(CMAKE_EXPORT_COMPILE_COMMANDS ON)||' third_party/libjxl/CMakeLists.txt
   # > jpegli inside libjxl
   rm -rf third_party/jpegli
   mkdir -p third_party/jpegli

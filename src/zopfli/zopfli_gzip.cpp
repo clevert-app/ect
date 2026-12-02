@@ -132,8 +132,8 @@ static void LoadFile(const char* filename,
   FILE* file = fopen(filename, "rb");
   if (!file) {*outsize = -1; return;}
 
-  fseek(file , 0 , SEEK_END);
-  *outsize = ftell(file);
+  fseeko(file, 0, SEEK_END);
+  *outsize = ftello(file);
   rewind(file);
 
   *out = (unsigned char*)malloc(*outsize + 16);

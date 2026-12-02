@@ -5,6 +5,7 @@ cmake_policy(SET CMP0074 NEW) # allow use of ZLIB_ROOT
 cmake_policy(SET CMP0135 NEW) # timestamp does not matter for local external project
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_C_STANDARD 17)
+add_compile_definitions(_FILE_OFFSET_BITS=64) # always use 64 bits off_t
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng/zlib-ng.h.in")
   message (FATAL_ERROR "third_party/zlib-ng not initialized")
 endif()
@@ -15,7 +16,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-O3" OR NOT CMAKE_C_FLAGS MATCHES "-O3")
   message(WARNING "missing -O3 inside CXX_FLAGS or CMAKE_C_FLAGS, will be slow")
 endif()
 
-option(ECT_MULTITHREADING "Enable multithreaded processing support" ON)
+option(ECT_MULTITHREADING "Enable multithreaded processing support" ON) # set to off is unsupported now
 option(ECT_LIBWEBP_SUPPORT "The libwebp support" ON)
 option(ECT_LIBJXL_SUPPORT "The libjxl (and jpegli) support" ON)
 

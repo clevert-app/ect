@@ -24,7 +24,7 @@ int IsGzip(const char * Infile, char** gzip_name){
     if (stat(Infile, &stats) != 0){
       return 2;
     }
-    size_t file_size = stats.st_size;
+    off_t file_size = stats.st_size;
     FILE * stream = fopen (Infile, "rb");
     if (!stream){
       return 2;
@@ -54,7 +54,7 @@ int IsGzip(const char * Infile, char** gzip_name){
             fclose(stream);
             return 2;
           }
-          if (12 + extra_size > file_size || fseek(stream, extra_size, SEEK_CUR) != 0) {
+          if (12 + extra_size > file_size || fseeko(stream, extra_size, SEEK_CUR) != 0) {
             fclose(stream);
             return 2;
           }

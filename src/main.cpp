@@ -145,14 +145,12 @@ static int zip_handler(const std::vector<std::string> &list, bool recompress, co
   return 0;
 }
 
-static int gzip_handler(const std::string &input_file, long long input_size, const char *outname) {
-  assert_with_msg(input_size != 0, "compress empty file unsupported");
+static int gzip_handler(const std::string &input_file, const char *outname) {
   char *gzip_name = nullptr; // the name in gzip header
   std::unique_ptr<char, decltype(&free)> gzip_name_(gzip_name, free);
   int is_gz = IsGzip(input_file.c_str(), &gzip_name);
   assert_with_msg(is_gz != 2, "bad gzip file");
-  assert_with_msg(!(is_gz == 3 && opt.strict), "strict mode on, gzip has extra field");
-  assert_with_msg(!exists(outname), "output file %s already exists", outname);
+  assert_with_msg(!(is_gz == 3 && opt.strict), "input gzip has extra field while strict mode on");
   static unsigned mt_block = parse_threads_count(nullptr, opt.mt_block);
   return ZopfliGzip(input_file.c_str(), outname, opt.mode, mt_block, false, true, gzip_name);
 }
@@ -167,9 +165,6 @@ static int png_handler(const std::string &input_file, const char *outname) {
   assert_with_msg(read_file(input_file.c_str(), &in_buf, &in_size) == 0, "read file failed");
   // std::unique_ptr<uint8_t, decltype(&free)> in_buf_(in_buf, free);
 
-  FILE *fd_out = fopen(outname, "wb");
-  assert_with_msg(fd_out, "open output file failed");
-  std::unique_ptr<FILE, decltype(&fclose)> fd_out_(fd_out, fclose);
   uint8_t *out_buf = nullptr;
   size_t out_size = 0;
 
@@ -190,37 +185,28 @@ static int png_handler(const std::string &input_file, const char *outname) {
     assert_with_msg(ect_png_code == 0, "ect_png failed with code %d", ect_png_code);
     if (out_size < in_size) {
       free(in_buf);
-      in_buf = out_buf, in_size = out_size;
-      if (opt.png_filter == 79)
-        printf("ect_png found better filter strategy %d\n", strategies[i]);
+      in_buf = out_buf, in_size = out_size; // swapped here
     } else {
       free(out_buf);
     }
     out_buf = nullptr, out_size = 0;
   }
 
-  size_t out_write_size = fwrite(in_buf, 1, in_size, fd_out); // in_buf already swapped
+  assert_with_msg(write_file(outname, in_buf, in_size) == 0, "write file failed");
   free(in_buf);
-  assert_with_msg(out_write_size == in_size, "write size not match");
   return 0;
 }
 
 static int jpeg_handler(const std::string &input_file, const char *outname) {
+#if defined(ECT_LIBJXL_SUPPORT)
   uint8_t *in_buf = nullptr;
   size_t in_size = 0;
   assert_with_msg(read_file(input_file.c_str(), &in_buf, &in_size) == 0, "read file failed");
-
-  FILE *fd_out = fopen(outname, "wb");
-  assert_with_msg(fd_out, "open output file failed");
-  std::unique_ptr<FILE, decltype(&fclose)> fd_out_(fd_out, fclose);
   uint8_t *out_buf = nullptr;
   size_t out_size = 0;
-
-#if defined(ECT_LIBJXL_SUPPORT)
   int ect_jpeg_code = ect_jpeg(in_buf, in_size, &out_buf, &out_size, opt.mode, opt.strip);
   assert_with_msg(ect_jpeg_code == 0, "ect_jpeg failed with code %d", ect_jpeg_code);
-  size_t out_write_size = fwrite(out_buf, 1, out_size, fd_out);
-  assert_with_msg(out_write_size == out_size, "write size not match");
+  assert_with_msg(write_file(outname, out_buf, out_size) == 0, "write file failed");
   free(in_buf);
   free(out_buf);
 #else
@@ -232,10 +218,14 @@ static int jpeg_handler(const std::string &input_file, const char *outname) {
 static int file_handler(const std::string &input_file) {
   std::string e = input_file.substr(input_file.find_last_of(".") + 1); // extension name
   for (char &c : e)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  long long input_size = filesize(input_file.c_str());
-  assert_with_msg(input_size >= 0, "bad file %s", input_file.c_str());
-  assert_with_msg(input_size < 1200000000, "input size too big"); // just random number
+    c = ('A' <= c && c <= 'Z') ? (c - 'A' + 'a') : c; // to lower
+  struct stat input_stat;
+  printf(">>> %s\n", input_file.c_str());
+  assert_with_msg(stat(input_file.c_str(), &input_stat) == 0, "open input file failed");
+  if (input_stat.st_size <= 0 || input_stat.st_size >= 1200000000) {
+    printf("input file is empty or too big\n");
+    return 0; // skip
+  }
   std::string output_file;
   const char *outname = opt.output;
   if (opt.output == nullptr) {
@@ -243,41 +233,48 @@ static int file_handler(const std::string &input_file) {
     outname = output_file.c_str();
   }
   int ret = 0;
-
   if (e == "zip" || e == "apk" || e == "docx" || e == "xlsx" || e == "pptx" || e == "dotx" ||
       e == "xltx" || e == "potx" || e == "odt" || e == "ods" || e == "odp" || e == "odg" ||
       e == "epub" || e == "3mf" || e == "jar" || e == "ipa") {
     ret = zip_handler(std::vector<std::string>{input_file}, true, outname);
   } else if (e == "gzip" || e == "gz" || e == "tgz") {
-    ret = gzip_handler(input_file, input_size, outname);
+    ret = gzip_handler(input_file, outname);
   } else if (e == "png") {
     ret = png_handler(input_file, outname);
   } else if (e == "jpg" || e == "jpeg") {
     ret = jpeg_handler(input_file, outname);
   } else {
-    printf("unsupported file extension %s", e.c_str());
-    return 0;
+    printf("unsupported file %s with extension name %s", input_file.c_str(), e.c_str());
+    return 0; // skip
   }
-  assert_with_msg(ret == 0, "failed file %s", input_file.c_str());
-  long long output_size = filesize(outname);
-  if (output_size < input_size) {
+  assert_with_msg(ret == 0, "failed, file %s", input_file.c_str());
+
+  struct stat output_stat;
+  assert_with_msg(stat(outname, &output_stat) == 0, "open output file failed");
+  if (output_stat.st_size < input_stat.st_size) {
     if (opt.output == nullptr) {
-      struct stat input_stat;
-      assert_with_msg(stat(input_file.c_str(), &input_stat) == 0, "read input permissions failed");
+      // is inplace, for example, replace `a.png` by `a.png.tmp`
 #ifdef _WIN32
-      int r = _chmod(outname, input_stat.st_mode & (_S_IREAD | _S_IWRITE));
+      _chmod(outname, input_stat.st_mode & (_S_IREAD | _S_IWRITE));
+      int r = MoveFileExA(outname, input_file.c_str(), MOVEFILE_REPLACE_EXISTING);
+      assert_with_msg(r != 0, "replace file %s failed", input_file.c_str());
 #else
-      int r = chmod(outname, input_stat.st_mode & 07777);
+      chmod(outname, input_stat.st_mode & 07777); // restore permission, but not assumed
+      int r = rename(outname, input_file.c_str());
+      assert_with_msg(r == 0, "replace file %s failed", input_file.c_str());
 #endif
-      assert_with_msg(r == 0, "set permissions failed");
-      RenameAndReplace(outname, input_file.c_str());
     }
-    if (!opt.quiet)
-      print_savings(input_size, output_size, opt.output ? opt.output : input_file.c_str());
+    if (!opt.quiet) {
+      print_savings(input_stat.st_size, output_stat.st_size,
+                    opt.output ? opt.output : input_file.c_str());
+    }
   } else {
-    unlink(outname);
-    if (!opt.quiet)
-      printf("> Not smaller, keep origin file %s\n", input_file.c_str());
+    if (opt.output == nullptr) {
+      unlink(outname);
+    }
+    if (!opt.quiet) {
+      printf("> Output not smaller\n");
+    }
   }
   return 0;
 }

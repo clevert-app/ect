@@ -1,7 +1,7 @@
 // zlialign needs android libutils, here is our compat implementation
 #ifndef ZIPALIGN_COMPAT_H_
 #define ZIPALIGN_COMPAT_H_
-#define _FILE_OFFSET_BITS 64
+// #define _FILE_OFFSET_BITS 64 // should use cmake to set this, before system headers
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
