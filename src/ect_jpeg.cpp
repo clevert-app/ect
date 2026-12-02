@@ -303,6 +303,7 @@ struct Decoder {
   std::vector<jpeg_saved_marker_ptr> markers;
   jpeg_saved_marker_ptr mpf = nullptr;
   jpeg_saved_marker_ptr xmp = nullptr;
+  bool iso_gain_map = false;
   ~Decoder() { jpeg_destroy_decompress(&src); }
 
   bool Read(const uint8_t *input, size_t size) {
@@ -327,11 +328,13 @@ struct Decoder {
     unsigned xmp_count = 0;
     for (jpeg_saved_marker_ptr m = src.marker_list; m; m = m->next) {
       markers.push_back(m);
-      if (HasTag(m, 2, "MPF\0", 4)) {
+      if (HasTag(m, 2, "MPF", 4)) {
         if (mpf)
           return false;
         mpf = m;
       }
+      if (HasTag(m, 2, "urn:iso:std:iso:ts:21496:-1", 28))
+        iso_gain_map = true;
       if (HasTag(m, 1, jpegli::kXMPTag, sizeof(jpegli::kXMPTag)))
         xmp = ++xmp_count == 1 ? m : nullptr;
     }
@@ -381,9 +384,10 @@ struct Encoder {
   void StartTranscode(Decoder &in, bool strip) {
     jpeg_write_coefficients(&dst, in.coeffs);
     for (jpeg_saved_marker_ptr m : in.markers) {
-      if (!strip || HasTag(m, 0, "JFIF\0", 5) || HasTag(m, 14, "Adobe", 5) ||
-          HasTag(m, 2, jpegli::kIccProfileTag, sizeof(jpegli::kIccProfileTag)))
+      if (!strip || HasTag(m, 0, "JFIF", 5) || HasTag(m, 14, "Adobe", 5) ||
+          HasTag(m, 2, "ICC_PROFILE", 12)) {
         jpeg_write_marker(&dst, m->marker, m->data, m->data_length);
+      }
     }
   }
 
@@ -489,7 +493,6 @@ bool MakeOptimizedScans(Decoder &in, Scans *scans) {
   return true;
 }
 
-// Only support google standard XMP GainMap item.
 int UpdateGainMapLength(jpeg_saved_marker_ptr xmp, size_t old_size, size_t new_size) {
   if (new_size >= old_size)
     exit(1);
@@ -526,7 +529,14 @@ int UpdateGainMapLength(jpeg_saved_marker_ptr xmp, size_t old_size, size_t new_s
 
 // Locate the TIFF header in the actual JPEG stream. A saved APP2 marker
 // contains its payload, but not the file position used by MPEntry offsets.
-size_t MpfTiffOffset(const uint8_t *buf, size_t size) {
+struct HdrOffsets {
+  size_t mpf = 0;      // TIFF header
+  size_t vivid = 0;    // APP8 marker start
+  size_t app_size = 2; // SOI plus APP segments
+};
+
+HdrOffsets FindHdrOffsets(const uint8_t *buf, size_t size) {
+  HdrOffsets offsets;
   size_t pos = 2; // SOI
   while (pos < size && buf[pos] == 0xff) {
     while (pos < size && buf[pos] == 0xff)
@@ -539,11 +549,16 @@ size_t MpfTiffOffset(const uint8_t *buf, size_t size) {
     const size_t len = LoadBE16(buf + pos);
     if (len < 2 || len > size - pos)
       break;
-    if (marker == JPEG_APP0 + 2 && len >= 6 && !memcmp(buf + pos + 2, "MPF\0", 4))
-      return pos + 6;
+    if (marker == JPEG_APP0 + 2 && len >= 6 && !memcmp(buf + pos + 2, "MPF", 4))
+      offsets.mpf = pos + 6;
+    if (marker >= JPEG_APP0 && marker <= JPEG_APP0 + 15)
+      offsets.app_size += len + 2;
+    if (marker == JPEG_APP0 + 8 && len >= 26 && !memcmp(buf + pos + 2, "ITUT35", 6) &&
+        buf[pos + 2 + 11] == 2 && buf[pos + 2 + 12] == 1)
+      offsets.vivid = pos - 2;
     pos += len;
   }
-  return 0;
+  return offsets;
 }
 
 int EncodeImage(Decoder &dec, bool strip, uint8_t **out_buf, size_t *out_size) {
@@ -609,11 +624,14 @@ int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *o
     return EncodeImage(dec, strip, out_buf, out_size);
   }
 
-  // below to process extended jpeg, such as hdr
+  // below to process extended jpeg, like hdr
+  // https://developer.android.com/media/platform/hdr-image-format
+  // 1. Google Ultra HDR (JPEG/R), was introduced in 2023
+  // 2. ISO 21496-1, was introduced in 2025
+  // since android 15, will encode 1 + 2
   if (strip || tail == 0)
     return 0x3;
   size_t base_size = in_size - tail;
-  size_t gain_size = tail;
 
   // below are ugly checks
 
@@ -637,13 +655,21 @@ int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *o
   const size_t ifd_end = ifd + 2 + 12 * get16(&tiff[ifd]) + 4;
   if (entries < ifd_end || entries > tiff.size() || tiff.size() - entries < 32)
     return 0x5;
-  const size_t origin = MpfTiffOffset(in_buf, base_size);
+  const HdrOffsets offsets = FindHdrOffsets(in_buf, base_size);
   const uint8_t *first = &tiff[entries];
   const uint8_t *second = first + 16;
   // pixel files can have a stale primary size, use the decoded EOI and the secondary entry
-  if (!origin || get32(first + 8) != 0)
+  if (!offsets.mpf || get32(first + 8) != 0)
     return 0x5;
-  if (get32(second + 4) != gain_size || get32(second + 8) != base_size - origin)
+  size_t gain_size = get32(second + 4);
+  if (!gain_size || gain_size > tail || get32(second + 8) != base_size - offsets.mpf)
+    return 0x5;
+
+  const uint8_t *trailer = in_buf + base_size + gain_size;
+  const size_t trailer_size = tail - gain_size;
+  // HDR Vivid stores two distances to the gain map, in big endian.
+  if (offsets.vivid && (LoadBE32(in_buf + offsets.vivid + 20) != base_size - offsets.vivid ||
+                        LoadBE32(in_buf + offsets.vivid + 24) != base_size - offsets.app_size))
     return 0x5;
 
   // optimize gain map image
@@ -651,40 +677,47 @@ int ect_jpeg(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *o
   Decoder dec_gain;
   if (!dec_gain.Read(gain_buf, gain_size))
     return 0x6;
-  if (dec_gain.src.src->bytes_in_buffer != 0 || !dec.xmp || dec_gain.mpf)
+  if (dec_gain.src.src->bytes_in_buffer != 0)
     return 0x6;
+  if (!dec.xmp && !dec_gain.iso_gain_map)
+    return 0x6; // at least one
   uint8_t *gain_out_buf = nullptr;
   size_t gain_out_size = 0;
   ret = EncodeImage(dec_gain, false, &gain_out_buf, &gain_out_size);
   if (ret != 0)
     return ret;
+  std::unique_ptr<uint8_t, decltype(&free)> gain_out_buf_(gain_out_buf, free);
   if (gain_out_size < gain_size) {
-    ret = UpdateGainMapLength(dec.xmp, gain_size, gain_out_size);
-    if (ret != 0)
-      return ret;
+    if (dec.xmp) {
+      ret = UpdateGainMapLength(dec.xmp, gain_size, gain_out_size);
+      if (ret != 0)
+        return ret;
+    }
     gain_buf = gain_out_buf;
     gain_size = gain_out_size;
-    gain_out_buf = nullptr;
   }
-  free(gain_out_buf);
-  // todo: release dec_gain
 
   ret = EncodeImage(dec, false, out_buf, out_size);
   if (ret != 0)
     return ret;
-  if (*out_size > UINT32_MAX || gain_size > ULONG_MAX - *out_size)
+  if (*out_size > UINT32_MAX || gain_size + trailer_size > ULONG_MAX - *out_size)
     return 0x7;
 
-  const size_t new_origin = MpfTiffOffset(*out_buf, *out_size);
-  if (!new_origin)
+  const HdrOffsets out = FindHdrOffsets(*out_buf, *out_size);
+  if (!out.mpf || (offsets.vivid && !out.vivid))
     return 0x8;
-  uint8_t *entry = *out_buf + new_origin + entries;
+  if (out.vivid) {
+    StoreBE32(*out_size - out.vivid, *out_buf + out.vivid + 20);
+    StoreBE32(*out_size - out.app_size, *out_buf + out.vivid + 24);
+  }
+  uint8_t *entry = *out_buf + out.mpf + entries;
   auto put32 = little ? StoreLE32 : StoreBE32;
   put32(*out_size, entry + 4);
   put32(gain_size, entry + 16 + 4);
-  put32(*out_size - new_origin, entry + 16 + 8);
-  *out_buf = static_cast<uint8_t *>(realloc(*out_buf, *out_size + gain_size));
+  put32(*out_size - out.mpf, entry + 16 + 8);
+  *out_buf = static_cast<uint8_t *>(realloc(*out_buf, *out_size + gain_size + trailer_size));
   memcpy(*out_buf + *out_size, gain_buf, gain_size);
-  *out_size += gain_size;
+  memcpy(*out_buf + *out_size + gain_size, trailer, trailer_size);
+  *out_size += gain_size + trailer_size;
   return 0;
 }
