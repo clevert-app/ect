@@ -1,6 +1,5 @@
 #include "ect_jpeg.h"
 #include "ect_png.h"
-#include "gztools.h"
 #include "support.h"
 #include "zipalign/ZipAlign.h"
 #include "zipalign/ZipFile.h"
@@ -134,7 +133,7 @@ static int zip_handler(const std::vector<std::string> &list, bool recompress, co
     std::unique_ptr<uint8_t, decltype(&free)> in_buf_(in_buf, free);
     uint8_t *out_buf = nullptr;
     size_t out_size = 0;
-    ZopfliBuffer(opt.mode, 1, in_buf, in_size, &out_buf, &out_size);
+    ZopfliBuffer(in_buf, in_size, &out_buf, &out_size, opt.mode, 1);
     std::unique_ptr<uint8_t, decltype(&free)> out_buf_(out_buf, free);
     assert_with_msg(out_size < UINT32_MAX, "invalid call");
     int method = ZipEntry::kCompressDeflated;
@@ -146,13 +145,18 @@ static int zip_handler(const std::vector<std::string> &list, bool recompress, co
 }
 
 static int gzip_handler(const std::string &input_file, const char *outname) {
-  char *gzip_name = nullptr; // the name in gzip header
-  std::unique_ptr<char, decltype(&free)> gzip_name_(gzip_name, free);
-  int is_gz = IsGzip(input_file.c_str(), &gzip_name);
-  assert_with_msg(is_gz != 2, "bad gzip file");
-  assert_with_msg(!(is_gz == 3 && opt.strict), "input gzip has extra field while strict mode on");
-  static unsigned mt_block = parse_threads_count(nullptr, opt.mt_block);
-  return ZopfliGzip(input_file.c_str(), outname, opt.mode, mt_block, false, true, gzip_name);
+  gzFile gzf_in = gzopen(input_file.c_str(), "rb");
+  assert_with_msg(gzf_in, "open input file %s failed", input_file.c_str());
+  FILE *fd_out = fopen(outname, "wb");
+  assert_with_msg(fd_out, "open output file %s failed", outname);
+  auto read = [gzf_in](uint8_t *buf, unsigned cap) { return gzread(gzf_in, buf, cap); };
+  int mt_block = parse_threads_count(nullptr, opt.mt_block);
+  int ret = ZopfliGzipStream(read, fd_out, opt.mode, mt_block);
+  assert_with_msg(ret == 0, "compress gzip stream failed, %d", ret);
+  int ret_gzclose = gzclose_r(gzf_in); // it also reports a truncated gzip member
+  assert_with_msg(ret_gzclose == Z_OK, "gzclose failed, %d", ret_gzclose);
+  assert_with_msg(fclose(fd_out) == 0, "close output gzip file failed");
+  return 0;
 }
 
 static int png_handler(const std::string &input_file, const char *outname) {
@@ -220,7 +224,6 @@ static int file_handler(const std::string &input_file) {
   for (char &c : e)
     c = ('A' <= c && c <= 'Z') ? (c - 'A' + 'a') : c; // to lower
   struct stat input_stat;
-  printf(">>> %s\n", input_file.c_str());
   assert_with_msg(stat(input_file.c_str(), &input_stat) == 0, "open input file failed");
   if (input_stat.st_size <= 0 || input_stat.st_size >= 1200000000) {
     printf("input file is empty or too big\n");
@@ -444,8 +447,12 @@ int main(int argc, char *argv[]) {
       assert_with_msg(fd_out, "open output file failed");
       fd_out_.reset(fd_out);
     }
-    // todo: --mt-block
-    return ZopfliGzipStream(opt.mode, stdin, fd_out);
+    auto read = [](uint8_t *buf, unsigned cap) {
+      int n = static_cast<int>(fread(buf, 1, cap, stdin));
+      return ferror(stdin) ? -1 : n;
+    };
+    int mt_block = parse_threads_count(nullptr, opt.mt_block);
+    return ZopfliGzipStream(read, fd_out, opt.mode, mt_block);
   }
   if (opt.output != nullptr && !opt.zip) {
     assert_with_msg(files.size() == 1, "to use --output, expected exactly 1 input file");

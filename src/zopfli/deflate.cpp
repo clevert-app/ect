@@ -1168,12 +1168,12 @@ static void DeflateDynamicBlock2(const ZopfliOptions* options, const unsigned ch
 
 static void DeflateSplittingFirst2(
   const ZopfliOptions* options, int final,
-  const unsigned char* in, size_t inend,
+  const unsigned char* in, size_t instart, size_t inend,
   unsigned char* bp, unsigned char** out, size_t* outsize,
   size_t npoints, size_t* splitpoints, SymbolStats* statsp,
  unsigned char twiceMode, ZopfliLZ77Store* twiceStore, size_t msize)
 {
-  size_t mnext = msize;
+  size_t mnext = instart + msize;
   unsigned numblocks = npoints + 1;
 
   unsigned threads = options->multithreading;
@@ -1185,7 +1185,7 @@ static void DeflateSplittingFirst2(
   size_t i;
 
   for (i = 0; i < numblocks; i++) {
-    d[i].start = i == 0 ? 0 : splitpoints[i - 1];
+    d[i].start = i == 0 ? instart : splitpoints[i - 1];
     d[i].end = i == npoints ? inend : splitpoints[i];
     d[i].statsp = &statsp[i];
   }
@@ -1227,7 +1227,7 @@ static void DeflateSplittingFirst2(
   }
   else{
     for (i = 0; i < numblocks; i++) {
-      size_t start = i == 0 ? 0 : splitpoints[i - 1];
+      size_t start = i == 0 ? instart : splitpoints[i - 1];
       size_t end = i == npoints ? inend : splitpoints[i];
 
       AddLZ77Block(d[i].btype, i == npoints && final,
@@ -1244,7 +1244,7 @@ static void DeflateSplittingFirst2(
 }
 
 static void ZopfliDeflateMulti(const ZopfliOptions* options, int final,
-                               const unsigned char* in, const size_t insize,
+                               const unsigned char* in, size_t instart, size_t inend,
                                unsigned char* bp, unsigned char** out, size_t* outsize){
   size_t msize = ZOPFLI_MASTER_BLOCK_SIZE;
 
@@ -1252,37 +1252,37 @@ static void ZopfliDeflateMulti(const ZopfliOptions* options, int final,
     msize /= 5;
   }
   ZopfliLZ77Store* lf = 0;//!
-  ZopfliLZ77Store dummy;
+  ZopfliLZ77Store dummy = {};
   if(options->twice){
-    lf = (ZopfliLZ77Store*)malloc(((insize / msize) + 1) * sizeof(ZopfliLZ77Store));
+    lf = (ZopfliLZ77Store*)malloc((((inend - instart) / msize) + 1) * sizeof(ZopfliLZ77Store));
     if(!lf){
       return;
     }
   }
 
   for (unsigned it = 0; it <= options->twice; it++) {
-    size_t i = 0;
+    size_t i = instart;
     size_t npoints = 0;
     size_t* splitpoints = 0;
     SymbolStats* stats = 0;
 
     unsigned mblocks = 0;
-    while (i < insize) {
+    while (i < inend) {
       if(it == 0 && options->twice){
         ZopfliInitLZ77Store(lf + mblocks);
       }
 
-      int masterfinal = (i + msize >= insize);
-      size_t size = masterfinal ? insize - i : msize;
+      int masterfinal = (i + msize >= inend);
+      size_t size = masterfinal ? inend - i : msize;
       ZopfliBlockSplit(options, in, i, i + size, &splitpoints, &npoints, &stats, 1 + (!!it), it ? lf[mblocks] : dummy);
-      if(i + size < insize){
+      if(i + size < inend){
         ZOPFLI_APPEND_DATA(i + size, &splitpoints, &npoints);
       }
       mblocks++;
       i += size;
     }
 
-    DeflateSplittingFirst2(options, final, in, insize, bp,
+    DeflateSplittingFirst2(options, final, in, instart, inend, bp,
                            out, outsize, npoints, splitpoints, stats,
                            options->twice && it != options->twice, lf, msize);
   }
@@ -1354,6 +1354,12 @@ void ZopfliDeflatePart(const ZopfliOptions* options, int final,
                         const unsigned char* in, size_t instart, size_t inend,
                         unsigned char* bp, unsigned char** out, size_t* outsize,
                         unsigned char* costmodelnotinited) {
+#ifndef NOMULTI
+  if (options->multithreading != 1 && (instart || inend >= options->noblocksplit)) {
+    ZopfliDeflateMulti(options, final, in, instart, inend, bp, out, outsize);
+    return;
+  }
+#endif
   ZopfliLZ77Store store;
   ZopfliInitLZ77Store(&store);
   if (!options->twice) {
@@ -1383,7 +1389,7 @@ void ZopfliDeflate(const ZopfliOptions* options, int final,
   }
 #ifndef NOMULTI
   if(options->multithreading != 1 && insize >= options->noblocksplit){
-    ZopfliDeflateMulti(options, final, in, insize, bp, out, outsize);
+    ZopfliDeflateMulti(options, final, in, 0, insize, bp, out, outsize);
     return;
   }
 #endif

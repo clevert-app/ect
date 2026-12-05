@@ -1,6 +1,12 @@
-#ifndef ZOPFLI_ZOPFLI_GZIP_H_
-#define ZOPFLI_ZOPFLI_GZIP_H_
-int ZopfliGzip(const char* filename, const char* outname, unsigned mode, unsigned multithreading, unsigned ZIP, unsigned char isGZ, const char* gzip_name);
-int ZopfliGzipStream(unsigned mode, FILE *fd_in, FILE *fd_out);
-void ZopfliBuffer(unsigned mode, unsigned multithreading, const unsigned char* in, size_t insize, unsigned char** out, size_t* outsize);
-#endif
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+// Compress data buffer, no streaming.
+int ZopfliBuffer(const uint8_t *in_buf, size_t in_size, uint8_t **out_buf, size_t *out_size,
+                 unsigned mode, unsigned mt_block);
+// Read from `read` function, write gzip stream to `fd_out`.
+// Function `read` should return the read count, 0 at EOF, negative on error.
+int ZopfliGzipStream(const std::function<int(uint8_t *, unsigned int)> &read, FILE *fd_out,
+                     unsigned mode, unsigned mt_block);

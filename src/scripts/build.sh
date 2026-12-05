@@ -251,7 +251,7 @@ if [ "$1" = bench ]; then
   i_apk=~/misc/res/pkgs/android/wps/wps.16.8.6.v2.apk
   i_apk=$res_bak/004.apk
   export ZIPALIGN_THREADS_COUNT=3 ZIPALIGN_ZOPFLI_LEVEL=6
-  launch --as zipalign -z -f -P 4 4 $i_apk $res/y.apk
+  launch --as zipalign -f -p -z 4 $i_apk $res/y.apk # or use -P 16 instead of -p
   zip_hash() { unzip -tqq $1 && unzip -p $1 | $(command -v md5 || echo md5sum) ; }
   hash_zip_i=$(zip_hash $i_apk)
   hash_zip_o=$(zip_hash $res/y.apk)

@@ -1069,6 +1069,10 @@ void ZopfliLZ77Optimal2(const ZopfliOptions* options,
     if (!costmodelnotinited && options->multithreading == 1){
       MixCostmodels(&st, &stats, .2);
     }
+    // Initialize the reusable cost model from the first block's statistics
+    if (costmodelnotinited && options->reuse_costmodel) {
+      CopyStats(&stats, &st);
+    }
   }
   else{
     SymbolStats fromBlocksplitting = *statsp;
